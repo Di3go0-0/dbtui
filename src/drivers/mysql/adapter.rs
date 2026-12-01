@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use sqlx::Row;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
+use sqlx::{AssertSqlSafe, Row};
 use tokio::sync::mpsc;
 
 use crate::core::DatabaseAdapter;
@@ -109,7 +109,7 @@ impl DatabaseAdapter for MysqlAdapter {
             quote_ident(schema),
             quote_ident(table)
         );
-        let row: (String, String) = sqlx::query_as(&query)
+        let row: (String, String) = sqlx::query_as(AssertSqlSafe(query))
             .fetch_one(&self.pool)
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -343,7 +343,10 @@ impl DatabaseAdapter for MysqlAdapter {
         // MySQL PREPARE requires a string literal, not a direct statement
         // Use a session variable to hold the SQL
         let set_sql = format!("SET @_dbtui_check = '{}'", sql.replace('\'', "''"));
-        if let Err(e) = sqlx::query(&set_sql).execute(&self.pool).await {
+        if let Err(e) = sqlx::query(AssertSqlSafe(set_sql))
+            .execute(&self.pool)
+            .await
+        {
             return Ok(vec![CompileDiagnostic {
                 line: 1,
                 col: 1,

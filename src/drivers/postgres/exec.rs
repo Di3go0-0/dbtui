@@ -8,7 +8,7 @@
 
 use futures_util::TryStreamExt;
 use sqlx::postgres::{PgConnection, PgPool};
-use sqlx::{Column as _, Either, Executor, Row, Statement};
+use sqlx::{AssertSqlSafe, Column as _, Either, Executor, Row, SqlSafeStr as _, Statement};
 
 use crate::core::error::DbResult;
 use crate::drivers::postgres::error::{is_transaction_block_refusal, plain_error, statement_error};
@@ -79,9 +79,9 @@ async fn run_in_transaction(
     if let Some(schema) = schema {
         // SET LOCAL lasts until the transaction ends, so no session state
         // leaks back into the pool.
-        let set_path = format!("SET LOCAL search_path TO {}", quote_schema(schema));
+        let set_path = AssertSqlSafe(format!("SET LOCAL search_path TO {}", quote_schema(schema)));
         (&mut *tx)
-            .execute(set_path.as_str())
+            .execute(set_path)
             .await
             .map_err(|e| plain_error(&e))?;
     }
@@ -117,9 +117,9 @@ async fn run_autocommit(
     if let Some(schema) = schema {
         // Without a transaction there is no SET LOCAL; the session-level
         // setting is undone below.
-        let set_path = format!("SET search_path TO {}", quote_schema(schema));
+        let set_path = AssertSqlSafe(format!("SET search_path TO {}", quote_schema(schema)));
         (&mut *conn)
-            .execute(set_path.as_str())
+            .execute(set_path)
             .await
             .map_err(|e| plain_error(&e))?;
     }
@@ -141,7 +141,9 @@ async fn run_statement(
     sql: &str,
     writer: &mut RowWriter<'_>,
 ) -> Result<Completion, sqlx::Error> {
-    let statement = (&mut *conn).prepare(sql).await?;
+    let statement = (&mut *conn)
+        .prepare(AssertSqlSafe(sql.to_string()).into_sql_str())
+        .await?;
     let columns: Vec<String> = statement
         .columns()
         .iter()

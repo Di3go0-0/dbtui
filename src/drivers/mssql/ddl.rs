@@ -1,10 +1,35 @@
 //! `CREATE TABLE` text for SQL Server tables.
 
+use crate::core::adapter::{leading_keyword, skip_leading_noise};
 use crate::core::models::Column;
 
 /// Bracket-quote an identifier, doubling embedded `]`.
 pub(super) fn bracket(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
+}
+
+/// Turn the `CREATE` a module was stored with into `CREATE OR ALTER`, so
+/// compiling an edited procedure, function, view or trigger replaces it
+/// instead of failing because it already exists.
+pub(super) fn create_or_alter(source: &str) -> String {
+    let start = skip_leading_noise(source);
+    let (before, rest) = source.split_at(start);
+    let Some(after) = rest
+        .get(.."CREATE".len())
+        .filter(|kw| kw.eq_ignore_ascii_case("CREATE"))
+        .and_then(|_| rest.get("CREATE".len()..))
+        .filter(|after| after.starts_with(char::is_whitespace))
+    else {
+        return source.to_string();
+    };
+    let next = leading_keyword(after);
+    if !matches!(
+        next.as_str(),
+        "PROC" | "PROCEDURE" | "FUNCTION" | "VIEW" | "TRIGGER"
+    ) {
+        return source.to_string();
+    }
+    format!("{before}CREATE OR ALTER{after}")
 }
 
 /// Assemble a `CREATE TABLE` statement.
@@ -63,6 +88,22 @@ mod tests {
         assert_eq!(bracket("orders"), "[orders]");
         assert_eq!(bracket("we]rd"), "[we]]rd]");
         assert_eq!(bracket("a.b"), "[a.b]");
+    }
+
+    #[test]
+    fn stored_modules_come_back_as_create_or_alter() {
+        assert_eq!(
+            create_or_alter("-- note\ncreate procedure dbo.p as select 1"),
+            "-- note\nCREATE OR ALTER procedure dbo.p as select 1"
+        );
+        for untouched in [
+            "CREATE OR ALTER VIEW v AS SELECT 1",
+            "CREATE TABLE t (id int)",
+            "",
+            "ALTER PROC p AS SELECT 1",
+        ] {
+            assert_eq!(create_or_alter(untouched), untouched);
+        }
     }
 
     #[test]

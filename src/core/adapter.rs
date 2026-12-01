@@ -115,8 +115,8 @@ pub trait DatabaseAdapter: Send + Sync {
     /// Fetch the databases on this server.
     ///
     /// An empty vec means the engine has no catalog level above schemas, and
-    /// the sidebar keeps its Connection → Schema shape. SQL Server is the only
-    /// driver that reports catalogs; there, every `schema` argument below is
+    /// the sidebar keeps its Connection → Schema shape. PostgreSQL and SQL
+    /// Server report catalogs; there, every `schema` argument below may be
     /// qualified as `database.schema` so one connection can reach them all.
     async fn get_catalogs(&self) -> DbResult<Vec<Catalog>> {
         Ok(vec![])
@@ -166,12 +166,11 @@ pub trait DatabaseAdapter: Send + Sync {
 
     /// Execute a query with the session pointed at `schema`, streaming results.
     ///
-    /// Only engines with a session-level default schema can honour this:
-    /// PostgreSQL (`search_path`) and Oracle (`CURRENT_SCHEMA`). MySQL's
-    /// schema *is* the connection's database, and SQL Server resolves
-    /// unqualified names through the login's default schema — a user property,
-    /// not a session setting — so both ignore it and the selection stays a
-    /// client-side context. The default implementation drops the schema.
+    /// PostgreSQL (`search_path`) and Oracle (`CURRENT_SCHEMA`) honour it
+    /// fully. SQL Server runs the query in the database of a
+    /// `database.schema`, but resolves unqualified names there through the
+    /// login's default schema, a user property no session can change. MySQL
+    /// ignores it. The default implementation drops the schema.
     async fn execute_streaming_in_schema(
         &self,
         query: &str,

@@ -25,6 +25,8 @@ const MAX_REDIRECTS: usize = 3;
 
 pub struct MssqlPool {
     config: Config,
+    /// The database every connection of this pool sits in between uses.
+    pub database: String,
     idle: Mutex<Vec<MssqlClient>>,
     permits: Arc<Semaphore>,
 }
@@ -33,9 +35,24 @@ impl MssqlPool {
     /// Open one connection eagerly so `connect()` fails fast on bad
     /// credentials instead of at the first query.
     pub async fn connect(config: Config) -> DbResult<Arc<Self>> {
-        let client = open(&config).await?;
+        let mut client = open(&config).await?;
+        // Asked of the server rather than read from `config`, which may leave
+        // the database to the login's default.
+        let row = client
+            .simple_query("SELECT DB_NAME()")
+            .await
+            .map_err(|e| connect_error(&e.to_string()))?
+            .into_row()
+            .await
+            .map_err(|e| connect_error(&e.to_string()))?;
+        let database = row
+            .as_ref()
+            .and_then(|r| r.get::<&str, _>(0))
+            .unwrap_or_default()
+            .to_string();
         Ok(Arc::new(Self {
             config,
+            database,
             idle: Mutex::new(vec![client]),
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         }))
@@ -58,6 +75,7 @@ impl MssqlPool {
 
         Ok(PooledClient {
             client: Some(client),
+            reusable: true,
             pool: Arc::clone(self),
             _permit: permit,
         })
@@ -67,6 +85,10 @@ impl MssqlPool {
 /// A checked-out client that returns itself to the pool when dropped.
 pub struct PooledClient {
     client: Option<MssqlClient>,
+    /// False while a user batch is running: until it is known to have ended
+    /// cleanly, the session may hold a transaction or sit in another
+    /// database, and must not be handed to anyone else.
+    reusable: bool,
     pool: Arc<MssqlPool>,
     _permit: OwnedSemaphorePermit,
 }
@@ -89,11 +111,19 @@ impl PooledClient {
     pub fn discard(mut self) {
         self.client = None;
     }
+
+    /// Mark whether the connection may go back to the pool when dropped. A
+    /// run that is cancelled halfway drops it while marked unusable, which
+    /// closes it.
+    pub fn set_reusable(&mut self, reusable: bool) {
+        self.reusable = reusable;
+    }
 }
 
 impl Drop for PooledClient {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take()
+        if self.reusable
+            && let Some(client) = self.client.take()
             && let Ok(mut idle) = self.pool.idle.lock()
             && idle.len() < MAX_CONNECTIONS
         {

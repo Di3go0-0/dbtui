@@ -1,5 +1,64 @@
 # Changelog
 
+## v0.6.1 — 2026-11-30
+
+SQL Server scripts run against the database they are told to. One connection
+reaches every database of the server, each script picks its own, and what one
+script does no longer changes where another one runs.
+
+### Added
+- **A database per script on SQL Server** — `<Space>C` in a script lists every
+  database of its connection, whether or not it was expanded in the explorer;
+  the chosen one is where the script runs, shown as `database.schema@connection`
+  in the status bar and in the top bar. `(follow connection)` goes back to the
+  connection's own. On PostgreSQL the picker lists databases too, with the
+  loaded schemas under each.
+- **`USE` moves the script** — a script that runs `USE other` stays in that
+  database from then on.
+- **Full names across databases** — after `FROM`, completion offers the
+  databases; `database.` completes its schemas and `database.schema.` (or
+  `database..`, or any of them in `[brackets]`) its tables, loading them on
+  demand. Columns and diagnostics follow the database a name says.
+- **`GO`** — scripts are cut into batches at `GO` lines (`GO 5` repeats), and
+  errors still land on their line.
+- A script's database or schema is remembered with it, as its connection was.
+
+### Fixed
+- **The script's database was ignored on SQL Server** — the picker stored the
+  choice, but every script ran in the connection's database. A connection with
+  no database configured could not list any.
+- **`USE` leaked into other scripts** — a script that changed database left a
+  pooled connection there for whichever statement came next, so the same query
+  found its tables one time and not the other. Connections now go back as they
+  were, with no `SET` option or open transaction left behind.
+- **An open transaction is reported** — a SQL Server execution that ends with a
+  transaction open is rolled back with an error, instead of holding locks and
+  swallowing later writes. Run `BEGIN TRAN` and its `COMMIT` together.
+- **Rows that were not shown on SQL Server** — a script opening with `USE` or
+  `SET`, or a write followed by `; SELECT`, ran without displaying its rows.
+- **`CREATE PROCEDURE/FUNCTION/VIEW/TRIGGER` on SQL Server** — always failed
+  with "Incorrect syntax near the keyword". Stored modules now open as
+  `CREATE OR ALTER`, and compile, as drops do, in their own database.
+- **`MERGE` on SQL Server** — its mandatory semicolon was stripped.
+- **One script's schema changed every script's** — picking a schema moved the
+  completion and diagnostics of all the scripts of that connection. Changing a
+  script's connection kept the schema of the previous one.
+- **Tables of other databases in completion** — they were offered by a bare
+  name that does not resolve. Tables outside the current schema are now
+  inserted with it, and SQL Server names that need brackets get them.
+- **False errors on valid T-SQL** — three- and four-part names, `sys.` views,
+  temporary tables, `OUTPUT inserted.x`, `GO`, `DECLARE`, `CROSS APPLY`.
+- **Columns that did not appear** — columns that had just loaded were not
+  offered until the text changed, and a table of the same name in another
+  connection kept them from loading at all.
+- After a `CREATE`/`DROP`, the explorer refreshes the schema the script ran in.
+- The connected schema is highlighted again in trees with databases.
+- A connection or schema chosen before a script was first saved is kept.
+
+### Changed
+- **Builds with current Rust and OpenSSL 4** — 0.6.0 no longer compiled with
+  Rust 1.100. sqlx is now 0.9, which needs Rust 1.94 or newer.
+
 ## v0.6.0 — 2026-10-12
 
 The schema becomes a picture. A new tab draws the entity-relationship diagram

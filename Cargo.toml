@@ -1,7 +1,8 @@
 [package]
 name = "dbtui"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
+rust-version = "1.94"
 description = "Terminal database client with Vim-style navigation"
 license = "MIT"
 authors = ["Juan Diego Rincon Franco"]
@@ -23,7 +24,7 @@ vimltui = "0.2.11"
 tokio = { version = "1", features = ["full"] }
 
 # Database drivers
-sqlx = { version = "0.7", features = ["runtime-tokio", "tls-native-tls", "postgres", "mysql", "chrono", "uuid", "bigdecimal", "ipnetwork", "mac_address"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-native-tls", "postgres", "mysql", "chrono", "uuid", "bigdecimal", "ipnetwork", "mac_address"] }
 uuid = "1"
 oracle = "0.6"
 chrono = "0.4"

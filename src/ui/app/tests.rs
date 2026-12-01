@@ -776,3 +776,328 @@ fn backslash_searches_columns_in_the_diagram() {
     assert!(screen.contains("\\user"), "{screen}");
     assert!(screen.contains("orders.user_id"), "{screen}");
 }
+
+/// A connected SQL Server with databases Sales (its own) and Audit, and a
+/// script bound to it.
+fn app_with_sql_server(sql: &str) -> (App, TabId) {
+    use crate::core::models::{Catalog, ConnectionConfig, DatabaseType, Schema, Table};
+    use crate::ui::state::TreeNode;
+    let (mut app, tab_id) = app_with_script(sql);
+    app.state.dialogs.saved_connections.push(ConnectionConfig {
+        name: "ms".into(),
+        db_type: DatabaseType::SqlServer,
+        host: "localhost".into(),
+        port: 1433,
+        username: "sa".into(),
+        password: String::new(),
+        database: Some("Sales".into()),
+        group: "Default".into(),
+    });
+    app.state.sidebar.tree.push(TreeNode::Connection {
+        name: "ms".into(),
+        expanded: true,
+        status: crate::ui::state::ConnStatus::Connected,
+    });
+    app.state
+        .engine
+        .metadata_indexes
+        .entry("ms".into())
+        .or_default()
+        .set_db_type(DatabaseType::SqlServer);
+    bind_script(&mut app, tab_id);
+    app.handle_message(AppMessage::CatalogsLoaded {
+        conn_name: "ms".into(),
+        catalogs: ["Audit", "Sales"]
+            .iter()
+            .map(|n| Catalog {
+                name: n.to_string(),
+            })
+            .collect(),
+    });
+    for (db, table) in [("Sales", "Orders"), ("Audit", "Events")] {
+        app.handle_message(AppMessage::SchemasLoaded {
+            conn_name: "ms".into(),
+            catalog: Some(db.into()),
+            schemas: vec![Schema { name: "dbo".into() }],
+        });
+        app.handle_message(AppMessage::TablesLoaded {
+            conn_name: "ms".into(),
+            schema: format!("{db}.dbo"),
+            items: vec![Table {
+                name: table.into(),
+                schema: format!("{db}.dbo"),
+                privilege: crate::core::models::ObjectPrivilege::Full,
+            }],
+        });
+    }
+    if let Some(idx) = app.state.engine.metadata_indexes.get_mut("ms") {
+        idx.set_current_schema("Sales.dbo");
+    }
+    (app, tab_id)
+}
+
+fn bind_script(app: &mut App, tab_id: TabId) {
+    if let Some(TabKind::Script { conn_name, .. }) =
+        app.state.find_tab_mut(tab_id).map(|t| &mut t.kind)
+    {
+        *conn_name = Some("ms".into());
+    }
+}
+
+/// Labels completion offers with the cursor at the end of the only line.
+fn completions(app: &mut App) -> Vec<String> {
+    if let Some(editor) = app
+        .state
+        .active_tab_mut()
+        .and_then(|t| t.active_editor_mut())
+    {
+        editor.cursor_row = 0;
+        editor.cursor_col = editor.lines[0].len();
+    }
+    app.sync_script_schema();
+    let _ = crate::ui::events::editor::update_completion_impl(&mut app.state, true);
+    app.state
+        .engine
+        .completion
+        .as_ref()
+        .map(|c| c.items.iter().map(|i| i.label.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn each_script_keeps_its_own_database() {
+    let (mut app, first) = app_with_sql_server("SELECT * FROM ");
+    let offered = completions(&mut app);
+    assert!(offered.contains(&"Orders".to_string()), "{offered:?}");
+    assert!(!offered.contains(&"Events".to_string()), "{offered:?}");
+    assert!(
+        offered.contains(&"Audit".to_string()),
+        "databases: {offered:?}"
+    );
+
+    // <leader>C lists the databases; picking one moves this script only.
+    app.dispatch_action(events::Action::OpenScriptSchemaPicker);
+    let picker = app.state.dialogs.script_schema_picker.as_ref();
+    let entries: Vec<&str> = picker
+        .map(|p| p.entries.iter().map(|e| e.label.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(entries, ["Audit", "Sales"]);
+    let text = screen_rows(&draw(&mut app, 100, 30)).join("\n");
+    assert!(text.contains("Script Database"), "{text}");
+    press(&mut app, 'j');
+    let enter = events::handle_key(&mut app.state, key(crossterm::event::KeyCode::Enter));
+    app.dispatch_action(enter);
+    assert_eq!(
+        app.state
+            .find_tab(first)
+            .and_then(|t| t.kind.schema_override()),
+        Some("Audit.dbo")
+    );
+    let offered = completions(&mut app);
+    assert!(offered.contains(&"Events".to_string()), "{offered:?}");
+    assert!(!offered.contains(&"Orders".to_string()), "{offered:?}");
+    let text = screen_rows(&draw(&mut app, 100, 30)).join("\n");
+    assert!(text.contains("Audit.dbo@ms"), "{text}");
+
+    // A second script on the same connection is still in Sales.
+    let second = app.state.open_or_focus_tab(TabKind::Script {
+        file_path: None,
+        name: "Script 2".into(),
+        conn_name: Some("ms".into()),
+        schema: None,
+    });
+    if let Some(editor) = app
+        .state
+        .find_tab_mut(second)
+        .and_then(|t| t.editor.as_mut())
+    {
+        editor.set_content("SELECT * FROM ");
+    }
+    let offered = completions(&mut app);
+    assert!(offered.contains(&"Orders".to_string()), "{offered:?}");
+    assert!(!offered.contains(&"Events".to_string()), "{offered:?}");
+
+    // `USE` moves the script that ran it, in the explorer's spelling.
+    app.handle_message(AppMessage::DatabaseUsed {
+        tab_id: second,
+        database: "AUDIT".into(),
+    });
+    assert_eq!(
+        app.state
+            .find_tab(second)
+            .and_then(|t| t.kind.schema_override()),
+        Some("Audit.dbo")
+    );
+}
+
+#[test]
+fn another_database_completes_by_its_full_name() {
+    for (sql, offered) in [
+        ("SELECT * FROM Audit.", "dbo"),
+        ("SELECT * FROM Audit.dbo.", "Events"),
+        ("SELECT * FROM [Audit].[dbo].", "Events"),
+        ("SELECT * FROM Audit..", "Events"),
+        ("SELECT * FROM dbo.", "Orders"),
+    ] {
+        let (mut app, _) = app_with_sql_server(sql);
+        assert_eq!(completions(&mut app), [offered], "{sql}");
+    }
+}
+
+#[test]
+fn the_schema_picker_opens_when_its_list_arrives() {
+    let (mut app, tab_id) = app_with_script("SELECT 1");
+    bind_script(&mut app, tab_id);
+    app.pending_schema_picker = Some(tab_id);
+    app.state.sidebar.tree.push(TreeNode::Connection {
+        name: "ms".into(),
+        expanded: true,
+        status: crate::ui::state::ConnStatus::Connected,
+    });
+    app.handle_message(AppMessage::CatalogsLoaded {
+        conn_name: "ms".into(),
+        catalogs: vec![crate::core::models::Catalog {
+            name: "Sales".into(),
+        }],
+    });
+    assert_eq!(app.state.overlay, Some(Overlay::ScriptSchema));
+    assert_eq!(app.pending_schema_picker, None);
+}
+
+/// Handle messages until `done` holds, or fail after ten seconds.
+async fn pump(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done(app) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {what}: {}",
+            app.state.status_message
+        );
+        match app.msg_rx.try_recv() {
+            Ok(msg) => app.handle_message(msg),
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+/// Run a script tab's SQL and return the first cell of its result.
+async fn run_script(app: &mut App, tab_id: TabId, sql: &str) -> String {
+    app.spawn_execute_query_at(tab_id, sql, false, 0);
+    pump(app, sql, |app| {
+        app.state.find_tab(tab_id).is_some_and(|t| !t.streaming)
+    })
+    .await;
+    // What follows the last batch (`DatabaseUsed`).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(msg) = app.msg_rx.try_recv() {
+        app.handle_message(msg);
+    }
+    app.state
+        .find_tab(tab_id)
+        .and_then(|t| t.result_tabs.get(t.active_result_idx))
+        .and_then(|r| r.result.rows.first()?.first().cloned())
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs DBTUI_TEST_MSSQL"]
+async fn live_scripts_run_in_the_database_they_picked() {
+    use crate::core::models::{ConnectionConfig, DatabaseType};
+    let Ok(spec) = std::env::var("DBTUI_TEST_MSSQL") else {
+        return;
+    };
+    let mut parts = spec.splitn(5, ':');
+    let mut next = || parts.next().unwrap_or_default().to_string();
+    // No database configured: the login's default opens.
+    let config = ConnectionConfig {
+        name: "ms".into(),
+        db_type: DatabaseType::SqlServer,
+        host: next(),
+        port: next().parse().expect("port"),
+        username: next(),
+        password: next(),
+        database: None,
+        group: "Default".into(),
+    };
+    let adapter: Arc<dyn DatabaseAdapter> = crate::drivers::create_adapter(&config)
+        .await
+        .expect("connect")
+        .into();
+    let (mut app, first) = app_with_script("SELECT 1");
+    app.state.dialogs.saved_connections.push(config);
+    app.add_connection(adapter, "ms");
+    bind_script(&mut app, first);
+    pump(&mut app, "the own database", |app| {
+        app.state
+            .engine
+            .metadata_indexes
+            .get("ms")
+            .is_some_and(|i| i.default_schema() == Some("master.dbo"))
+    })
+    .await;
+    let second = app.state.open_or_focus_tab(TabKind::Script {
+        file_path: None,
+        name: "Script 2".into(),
+        conn_name: Some("ms".into()),
+        schema: None,
+    });
+
+    // The picker offers databases nobody expanded in the explorer.
+    app.dispatch_action(events::Action::OpenScriptSchemaPicker);
+    let offered: Vec<String> = app
+        .state
+        .dialogs
+        .script_schema_picker
+        .as_ref()
+        .map(|p| p.entries.iter().map(|e| e.label.clone()).collect())
+        .unwrap_or_default();
+    assert!(offered.contains(&"msdb".to_string()), "{offered:?}");
+    app.dispatch_action(events::Action::SetScriptSchema {
+        schema: Some("msdb.dbo".into()),
+    });
+    pump(&mut app, "the picked database", |app| {
+        app.state
+            .engine
+            .metadata_indexes
+            .get("ms")
+            .is_some_and(|i| i.is_catalog_loaded("msdb"))
+    })
+    .await;
+
+    for _ in 0..3 {
+        assert_eq!(
+            run_script(&mut app, second, "SELECT DB_NAME();").await,
+            "msdb"
+        );
+        assert_eq!(
+            run_script(&mut app, first, "SELECT DB_NAME()").await,
+            "master"
+        );
+    }
+    // `USE` moves only the script that says it.
+    let moved = run_script(&mut app, first, "USE tempdb\nGO\nSELECT DB_NAME()").await;
+    assert_eq!(moved, "tempdb");
+    assert_eq!(
+        run_script(&mut app, first, "SELECT DB_NAME()").await,
+        "tempdb"
+    );
+    assert_eq!(
+        run_script(&mut app, second, "SELECT DB_NAME()").await,
+        "msdb"
+    );
+    assert_eq!(
+        run_script(
+            &mut app,
+            second,
+            "SELECT name FROM tempdb.sys.schemas WHERE name = 'dbo'"
+        )
+        .await,
+        "dbo"
+    );
+    // And back to the connection's own.
+    app.dispatch_action(events::Action::SetScriptSchema { schema: None });
+    assert_eq!(
+        run_script(&mut app, second, "SELECT DB_NAME()").await,
+        "master"
+    );
+}

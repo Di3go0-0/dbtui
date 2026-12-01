@@ -120,12 +120,25 @@ impl App {
     }
 
     pub(super) fn handle_message(&mut self, msg: AppMessage) {
+        // Most messages change the metadata the cached analysis was made
+        // from; with a stale one, columns that had just arrived were not
+        // offered until the text changed.
+        self.state.engine.analysis_cache = None;
         match msg {
             AppMessage::CatalogsLoaded {
                 conn_name,
                 catalogs,
             } => {
                 self.handle_catalogs_loaded(conn_name, catalogs);
+            }
+            AppMessage::CatalogFailed {
+                conn_name,
+                catalog,
+                error,
+            } => {
+                let message = format!("{catalog}: {error}");
+                self.catalogs_loading.remove(&(conn_name, catalog));
+                self.handle_message(AppMessage::Error(message));
             }
             AppMessage::SchemasLoaded {
                 conn_name,
@@ -153,10 +166,20 @@ impl App {
                     .engine
                     .metadata_indexes
                     .get(&conn_name)
-                    .and_then(|idx| idx.current_schema())
+                    .and_then(|idx| idx.default_schema())
                     .is_some_and(|cs| cs.eq_ignore_ascii_case(&schema));
                 if is_primary_schema && self.state.metadata_ready.insert(conn_name.clone()) {
                     self.state.status_message = "Context ready".to_string();
+                    self.refresh_active_diagnostics();
+                } else if self
+                    .state
+                    .engine
+                    .metadata_indexes
+                    .get(&conn_name)
+                    .and_then(|idx| idx.current_schema())
+                    .is_some_and(|cs| cs.eq_ignore_ascii_case(&schema))
+                {
+                    // The schema of the script on screen.
                     self.refresh_active_diagnostics();
                 }
             }
@@ -676,7 +699,10 @@ impl App {
                 self.state.status_message = format!("Error: {error}");
                 self.finish_loading();
             }
-            AppMessage::DdlExecuted { query } => {
+            AppMessage::DatabaseUsed { tab_id, database } => {
+                self.follow_used_database(tab_id, &database);
+            }
+            AppMessage::DdlExecuted { tab_id, query } => {
                 // Refresh the relevant tree category based on the DDL statement
                 let upper = query.trim_start().to_uppercase();
                 let kind = if upper.contains("TABLE") {
@@ -700,9 +726,24 @@ impl App {
                 } else {
                     None
                 };
-                if let Some(kind) = kind
-                    && let Some(schema) = self.state.conn.current_schema.clone()
-                {
+                // The statement ran on the tab's connection, in its schema —
+                // not wherever the explorer happens to be.
+                let Some(kind) = kind else { return };
+                let target = self.state.find_tab(tab_id).and_then(|tab| {
+                    let conn = tab.kind.conn_name()?.to_string();
+                    let index = self.state.engine.metadata_indexes.get(&conn)?;
+                    let schema = tab
+                        .kind
+                        .schema_override()
+                        .or(index.default_schema())?
+                        .to_string();
+                    Some((conn, schema))
+                });
+                if let Some((conn, schema)) = target {
+                    if let Some(adapter) = self.adapter_for(&conn) {
+                        self.spawn_load_children_for(&conn, &schema, kind, &adapter);
+                    }
+                } else if let Some(schema) = self.state.conn.current_schema.clone() {
                     self.spawn_load_children(&schema, kind);
                 }
             }
@@ -833,7 +874,6 @@ impl App {
                         .or_default();
                     idx.cache_columns(schema, table, resolved);
                 }
-                self.state.engine.column_cache.insert(key, columns);
             }
         }
     }

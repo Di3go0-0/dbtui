@@ -132,6 +132,10 @@ pub enum Action {
     LoadCatalogSchemas {
         catalog: String,
     },
+    /// Load the schemas of a database a script names.
+    LoadCompletionCatalog {
+        catalog: String,
+    },
     OpenScriptSchemaPicker,
     SetScriptSchema {
         schema: Option<String>,

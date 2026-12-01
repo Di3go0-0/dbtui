@@ -175,6 +175,36 @@ pub fn identifier_before_dot(before_cursor: &str) -> Option<(&str, usize)> {
     Some((&before_cursor[id_start..id_end], id_start))
 }
 
+/// The dotted names before the cursor: `a.[b c].pre` gives `["a", "b c"]`.
+/// Understands `[bracketed]` names and the empty middle part of SQL Server's
+/// `database..table`.
+pub fn qualifier_chain(before_cursor: &str) -> Vec<String> {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@');
+    let mut rest = before_cursor.trim_end_matches(is_word);
+    // An opening bracket the cursor is still inside of.
+    rest = rest.strip_suffix('[').unwrap_or(rest);
+    let mut parts = Vec::new();
+    while let Some(before_dot) = rest.strip_suffix('.') {
+        if let Some(inner) = before_dot.strip_suffix(']') {
+            let Some(open) = inner.rfind('[') else {
+                break;
+            };
+            parts.push(inner[open + 1..].to_string());
+            rest = &inner[..open];
+        } else {
+            let head = before_dot.trim_end_matches(is_word);
+            let word = &before_dot[head.len()..];
+            if word.is_empty() && !head.ends_with('.') {
+                break;
+            }
+            parts.push(word.to_string());
+            rest = head;
+        }
+    }
+    parts.reverse();
+    parts
+}
+
 /// Detect a `qualifier1.qualifier2.` chain immediately before the cursor.
 /// Returns `(qualifier1, qualifier2)` when the text ends with two identifiers
 /// separated by a single dot, e.g. `schema1.emp_pkg.<cursor>`.
@@ -325,6 +355,16 @@ fn skip_paren_group(tokens: &[Token<'_>], start: usize) -> usize {
     idx
 }
 
+/// Join the qualifiers of a table name. The schema SQL Server leaves out in
+/// `database..table` is the default one.
+pub fn join_qualifiers(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|p| if p.is_empty() { "dbo" } else { *p })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// Result of parsing a single table reference starting at a Word token.
 struct ParsedTableRef {
     schema: Option<String>,
@@ -385,20 +425,32 @@ fn parse_single_table_ref(tokens: &[Token<'_>], start: usize) -> Option<ParsedTa
         });
     }
 
-    // schema.table
-    if k < tokens.len()
-        && tokens[k].kind == TokenKind::Dot
-        && k + 1 < tokens.len()
-        && tokens[k + 1].kind == TokenKind::Word
-    {
-        let second = &tokens[k + 1];
-        k += 2;
+    // schema.table, database.schema.table, database..table
+    let mut parts = vec![first.text];
+    let mut last = first;
+    while k < tokens.len() && tokens[k].kind == TokenKind::Dot {
+        if k + 1 < tokens.len() && tokens[k + 1].kind == TokenKind::Word {
+            last = &tokens[k + 1];
+            parts.push(last.text);
+            k += 2;
+        } else if k + 2 < tokens.len()
+            && tokens[k + 1].kind == TokenKind::Dot
+            && tokens[k + 2].kind == TokenKind::Word
+        {
+            parts.push("");
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    if parts.len() > 1 {
+        let name = parts.pop().unwrap_or_default().to_string();
         return Some(ParsedTableRef {
-            schema: Some(first.text.to_string()),
-            name: second.text.to_string(),
+            schema: Some(join_qualifiers(&parts)),
+            name,
             row: first.row,
             col_start: first.col,
-            col_end: second.col + second.text.len(),
+            col_end: last.col + last.text.len(),
             function_call: None,
             next_idx: k,
             is_table_fn: false,
@@ -1089,6 +1141,38 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(rebuilt, lines[0]);
+    }
+
+    #[test]
+    fn qualifier_chains() {
+        assert_eq!(qualifier_chain("SELECT * FROM Sales."), ["Sales"]);
+        assert_eq!(qualifier_chain("FROM Sales.dbo.Or"), ["Sales", "dbo"]);
+        assert_eq!(qualifier_chain("FROM [my db].[dbo].["), ["my db", "dbo"]);
+        assert_eq!(qualifier_chain("FROM Sales..Or"), ["Sales", ""]);
+        assert!(qualifier_chain("FROM Orders").is_empty());
+        assert!(qualifier_chain("1 + .").is_empty());
+        assert_eq!(qualifier_chain("FROM año."), ["año"]);
+    }
+
+    #[test]
+    fn table_refs_keep_their_database() {
+        let refs = |sql: &str| -> Vec<(Option<String>, String, Option<String>)> {
+            extract_table_refs_from_tokens(&tokenize_sql(&[sql]))
+                .into_iter()
+                .map(|r| (r.schema, r.name, r.alias))
+                .collect()
+        };
+        assert_eq!(
+            refs("FROM Sales.dbo.Orders o JOIN Audit..Log l ON"),
+            [
+                (Some("Sales.dbo".into()), "Orders".into(), Some("o".into())),
+                (Some("Audit.dbo".into()), "Log".into(), Some("l".into())),
+            ]
+        );
+        assert_eq!(
+            refs("FROM hr.emp e"),
+            [(Some("hr".into()), "emp".into(), Some("e".into()))]
+        );
     }
 
     fn ctx(sql: &str) -> CursorContext {

@@ -91,8 +91,16 @@ pub struct MetadataIndex {
     /// Active database type.
     db_type: Option<DatabaseType>,
 
-    /// The current/default schema for unqualified references.
-    current_schema: Option<String>,
+    /// The connection's own schema for unqualified references.
+    default_schema: Option<String>,
+
+    /// The schema of the script being edited, while it overrides the
+    /// connection's.
+    script_schema: Option<String>,
+
+    /// Databases a statement can name from any other (SQL Server):
+    /// UPPERCASE key → display name. Empty for engines that cannot.
+    catalogs: HashMap<String, String>,
 }
 
 impl MetadataIndex {
@@ -114,11 +122,77 @@ impl MetadataIndex {
     }
 
     pub fn set_current_schema(&mut self, schema: &str) {
-        self.current_schema = Some(schema.to_string());
+        self.default_schema = Some(schema.to_string());
     }
 
+    /// The schema unqualified names resolve to: the edited script's own, or
+    /// the connection's.
     pub fn current_schema(&self) -> Option<&str> {
-        self.current_schema.as_deref()
+        self.script_schema
+            .as_deref()
+            .or(self.default_schema.as_deref())
+    }
+
+    /// The connection's schema, whatever the edited script overrides it with.
+    pub fn default_schema(&self) -> Option<&str> {
+        self.default_schema.as_deref()
+    }
+
+    /// Point unqualified names at a script's schema, or back at the
+    /// connection's. Returns whether anything changed.
+    pub fn set_script_schema(&mut self, schema: Option<&str>) -> bool {
+        if self.script_schema.as_deref() == schema {
+            return false;
+        }
+        self.script_schema = schema.map(str::to_string);
+        true
+    }
+
+    /// Database part of the current schema, for connections whose schemas are
+    /// named `database.schema`.
+    pub fn current_catalog(&self) -> Option<&str> {
+        self.current_schema()
+            .and_then(|s| s.rsplit_once('.'))
+            .map(|(db, _)| db)
+            .filter(|db| !db.is_empty())
+    }
+
+    /// Replace the databases statements can name from any other.
+    pub fn set_catalogs<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        self.catalogs = names
+            .into_iter()
+            .map(|n| (n.to_uppercase(), n.to_string()))
+            .collect();
+    }
+
+    /// True when statements can name other databases (SQL Server).
+    pub fn has_catalogs(&self) -> bool {
+        !self.catalogs.is_empty()
+    }
+
+    /// Display name of a known database.
+    pub fn catalog(&self, name: &str) -> Option<&str> {
+        self.catalogs.get(&name.to_uppercase()).map(String::as_str)
+    }
+
+    /// Display names of the known databases.
+    pub fn all_catalogs(&self) -> impl Iterator<Item = &str> {
+        self.catalogs.values().map(String::as_str)
+    }
+
+    /// Bare names of the loaded schemas of one database.
+    pub fn schemas_in_catalog(&self, catalog: &str) -> Vec<&str> {
+        self.schemas
+            .values()
+            .filter_map(|s| s.rsplit_once('.'))
+            .filter(|(db, _)| db.eq_ignore_ascii_case(catalog))
+            .map(|(_, schema)| schema)
+            .collect()
+    }
+
+    /// Whether the schemas of a database have been loaded.
+    pub fn is_catalog_loaded(&self, catalog: &str) -> bool {
+        !self.schemas_in_catalog(catalog).is_empty()
     }
 
     pub fn add_schema(&mut self, name: &str) {
@@ -138,16 +212,16 @@ impl MetadataIndex {
             return upper;
         }
         let suffix = format!(".{upper}");
-        if let Some(db) = self
-            .current_schema
-            .as_deref()
-            .and_then(|s| s.rsplit_once('.'))
-            .map(|(db, _)| db.to_uppercase())
-        {
+        if let Some(db) = self.current_catalog().map(str::to_uppercase) {
             let in_own = format!("{db}{suffix}");
             if self.schemas.contains_key(&in_own) {
                 return in_own;
             }
+        }
+        // Where a statement can name any database, a bare schema is always the
+        // current database's.
+        if self.has_catalogs() {
+            return upper;
         }
         let mut candidates = self.schemas.keys().filter(|k| k.ends_with(&suffix));
         match (candidates.next(), candidates.next()) {
@@ -195,7 +269,9 @@ impl MetadataIndex {
         self.function_return_columns.clear();
         self.foreign_keys.clear();
         self.db_type = None;
-        self.current_schema = None;
+        self.default_schema = None;
+        self.script_schema = None;
+        self.catalogs.clear();
     }
 
     // -----------------------------------------------------------------------
@@ -383,13 +459,38 @@ impl MetadataIndex {
             .collect()
     }
 
-    /// Find the schema for an unqualified object name. Returns the first match.
+    /// Find the schema for an unqualified object name: the current schema,
+    /// then the current database, then — where an unqualified name cannot
+    /// mean another database's object — nothing else; otherwise any schema.
     pub fn resolve_schema_for(&self, object_name: &str) -> Option<&str> {
-        let upper = object_name.to_uppercase();
-        self.objects
+        let name = object_name.to_uppercase();
+        if let Some(current) = self.current_schema() {
+            let key = ObjectKey {
+                schema: self.schema_key(current),
+                name: name.clone(),
+            };
+            if let Some(entry) = self.objects.get(&key) {
+                return Some(entry.schema_display.as_str());
+            }
+        }
+        let mut matches = self
+            .objects
             .iter()
-            .find(|(key, _)| key.name == upper)
-            .map(|(_, entry)| entry.schema_display.as_str())
+            .filter(|(key, _)| key.name == name)
+            .map(|(_, entry)| entry.schema_display.as_str());
+        match self.current_catalog() {
+            Some(_) => matches.find(|schema| self.in_current_catalog(schema)),
+            None => matches.next(),
+        }
+    }
+
+    /// Whether a schema registered by the explorer belongs to the current
+    /// database. Always true for connections without a catalog level.
+    pub fn in_current_catalog(&self, schema: &str) -> bool {
+        match (self.current_catalog(), schema.rsplit_once('.')) {
+            (Some(current), Some((db, _))) => db.eq_ignore_ascii_case(current),
+            _ => true,
+        }
     }
 }
 
@@ -408,6 +509,36 @@ mod tests {
         idx.add_object("HR", "EMPLOYEE_SUMMARY", ObjectKind::View);
         idx.add_object("FINANCE", "INVOICES", ObjectKind::Table);
         idx
+    }
+
+    #[test]
+    fn a_script_database_decides_what_bare_names_mean() {
+        let mut idx = MetadataIndex::new();
+        idx.set_catalogs(["Sales", "Audit"]);
+        for schema in ["Sales.dbo", "Audit.dbo", "Audit.log"] {
+            idx.add_schema(schema);
+        }
+        idx.add_object("Sales.dbo", "Orders", ObjectKind::Table);
+        idx.add_object("Audit.dbo", "Orders", ObjectKind::Table);
+        idx.add_object("Audit.log", "Events", ObjectKind::Table);
+        idx.set_current_schema("Sales.dbo");
+        assert_eq!(idx.resolve_schema_for("orders"), Some("Sales.dbo"));
+        assert_eq!(idx.resolve_schema_for("events"), None, "another database's");
+        assert!(!idx.is_known_schema("log"));
+
+        assert!(idx.set_script_schema(Some("Audit.dbo")));
+        assert!(!idx.set_script_schema(Some("Audit.dbo")));
+        assert_eq!(idx.resolve_schema_for("orders"), Some("Audit.dbo"));
+        assert_eq!(idx.resolve_schema_for("events"), Some("Audit.log"));
+        assert_eq!(idx.canonical_schema("log"), Some("Audit.log"));
+        assert_eq!(idx.default_schema(), Some("Sales.dbo"));
+
+        idx.set_script_schema(None);
+        assert_eq!(idx.current_schema(), Some("Sales.dbo"));
+        let mut schemas = idx.schemas_in_catalog("audit");
+        schemas.sort();
+        assert_eq!(schemas, ["dbo", "log"]);
+        assert_eq!(idx.catalog("sales"), Some("Sales"));
     }
 
     #[test]

@@ -149,7 +149,8 @@ fn local_diagnostics(
         return Vec::new();
     };
     let ready = conn_name.is_some_and(|cn| state.metadata_ready.contains(cn));
-    let empty = MetadataIndex::new();
+    let mut empty = MetadataIndex::new();
+    empty.set_db_type(db_type);
     let metadata = if ready { index } else { &empty };
     let dialect = crate::sql_engine::dialect::dialect_for(db_type);
 

@@ -118,9 +118,11 @@ impl App {
         // opposite: they REQUIRE the trailing `;` on the final END, so those
         // are left alone. Only the tail is touched, so positions the server
         // reports still line up with the editor text.
+        let db_type = adapter.db_type();
         let query = {
             let trimmed = strip_trailing_comments(query.trim_end());
-            if is_plsql_block(&trimmed) {
+            // T-SQL accepts the semicolon everywhere and MERGE requires it.
+            if is_plsql_block(&trimmed) || db_type == DatabaseType::SqlServer {
                 trimmed
             } else {
                 trimmed.trim_end_matches(';').trim_end().to_string()
@@ -181,13 +183,19 @@ impl App {
             // task has ended, one way or another.
             match stream_handle.await {
                 Ok(Ok(())) => {
+                    if db_type == DatabaseType::SqlServer
+                        && let Some(database) =
+                            crate::sql_engine::use_database::used_database(&query)
+                    {
+                        let _ = tx.send(AppMessage::DatabaseUsed { tab_id, database }).await;
+                    }
                     // A DDL statement went through — refresh the tree.
                     let upper = query.trim_start().to_uppercase();
                     if ["CREATE", "DROP", "ALTER", "RENAME"]
                         .iter()
                         .any(|kw| upper.starts_with(kw))
                     {
-                        let _ = tx.send(AppMessage::DdlExecuted { query }).await;
+                        let _ = tx.send(AppMessage::DdlExecuted { tab_id, query }).await;
                     }
                 }
                 Ok(Err(e)) => {

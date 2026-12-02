@@ -44,13 +44,16 @@ pub(crate) fn is_row_producing(db: DatabaseType, sql: &str) -> bool {
         ),
         DatabaseType::SqlServer => match keyword.as_str() {
             "EXEC" | "EXECUTE" => true,
-            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => contains_keyword(db, sql, &["OUTPUT"]),
-            // A batch that opens with procedural T-SQL returns rows whenever
-            // a later statement in it does. `SET` and `USE` are left out on
-            // purpose: sent as a raw batch they would change the options or
-            // the database of a pooled session for whoever uses it next.
-            "DECLARE" | "IF" | "BEGIN" | "WHILE" => {
-                contains_keyword(db, sql, &["SELECT", "EXEC", "EXECUTE"])
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
+                contains_keyword(db, sql, &["OUTPUT"])
+                    || after_first_semicolon(db, sql).is_some_and(|rest| {
+                        contains_keyword(db, &rest, &["SELECT", "EXEC", "EXECUTE"])
+                    })
+            }
+            // A batch that opens with procedural T-SQL, or with `USE`/`SET`,
+            // returns rows whenever a later statement in it does.
+            "DECLARE" | "IF" | "BEGIN" | "WHILE" | "SET" | "USE" | "PRINT" => {
+                contains_keyword(db, sql, &["SELECT", "EXEC", "EXECUTE", "OUTPUT"])
             }
             _ => false,
         },
@@ -76,6 +79,112 @@ pub(crate) fn contains_keyword(db: DatabaseType, sql: &str, keywords: &[&str]) -
         .any(|w| keywords.contains(&w.as_str()))
 }
 
+/// The text after the first `;` that sits outside string literals, quoted
+/// identifiers and comments.
+fn after_first_semicolon(db: DatabaseType, sql: &str) -> Option<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ';' {
+            return Some(chars[i + 1..].iter().collect());
+        }
+        i = skip_opaque(db, &chars, i).unwrap_or(i + 1);
+    }
+    None
+}
+
+/// One batch of a T-SQL script, and the 0-based line of the script it starts
+/// on.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub(crate) first_line: usize,
+    pub(crate) sql: String,
+    /// How many times to run it (`GO 5`).
+    pub(crate) repeat: usize,
+}
+
+/// Upper bound on the count of a `GO n`, so a typo does not run for hours.
+const MAX_GO_REPEAT: usize = 1000;
+
+/// Split a T-SQL script on its `GO` lines. `GO` is not T-SQL: every client
+/// cuts the script there and sends the pieces one after the other. A `GO`
+/// inside a literal or a comment does not count.
+pub(crate) fn split_go_batches(sql: &str) -> Vec<Batch> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut batches = Vec::new();
+    let (mut batch_start, mut first_line) = (0, 0);
+    let (mut i, mut line) = (0, 0);
+    let mut at_line_start = true;
+    let push = |batches: &mut Vec<Batch>, from: usize, to: usize, first_line, repeat| {
+        let sql: String = chars[from..to].iter().collect();
+        if skip_leading_noise(&sql) < sql.len() {
+            batches.push(Batch {
+                first_line,
+                sql,
+                repeat,
+            });
+        }
+    };
+    while i < chars.len() {
+        if at_line_start {
+            let end = skip_line(&chars, i);
+            let text: String = chars[i..end].iter().collect();
+            if let Some(repeat) = go_repeat(&text) {
+                push(&mut batches, batch_start, i, first_line, repeat);
+                i = (end + 1).min(chars.len());
+                line += 1;
+                (batch_start, first_line) = (i, line);
+                at_line_start = true;
+                continue;
+            }
+        }
+        // `skip_line` stops on the newline itself, so a comment never hides
+        // the line break that ends it.
+        let next = skip_opaque(DatabaseType::SqlServer, &chars, i).unwrap_or(i + 1);
+        line += chars[i..next].iter().filter(|c| **c == '\n').count();
+        at_line_start = next == i + 1 && chars[i] == '\n';
+        i = next;
+    }
+    push(&mut batches, batch_start, chars.len(), first_line, 1);
+    batches
+}
+
+/// The repeat count of a `GO` line, or `None` when `line` is not one.
+fn go_repeat(line: &str) -> Option<usize> {
+    let line = line.split("--").next().unwrap_or("").trim();
+    let line = line.trim_end_matches(';');
+    let (word, rest) = line.split_at_checked(2)?;
+    if !word.eq_ignore_ascii_case("GO") {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(1);
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    rest.trim()
+        .parse::<usize>()
+        .ok()
+        .map(|n| n.min(MAX_GO_REPEAT))
+}
+
+/// Index just past the comment, literal or quoted identifier opening at `i`,
+/// or `None` when nothing opens there.
+fn skip_opaque(db: DatabaseType, chars: &[char], i: usize) -> Option<usize> {
+    let next = chars.get(i + 1).copied();
+    Some(match chars[i] {
+        '-' if next == Some('-') => skip_line(chars, i),
+        '#' if db == DatabaseType::MySQL => skip_line(chars, i),
+        '/' if next == Some('*') => skip_block_comment(chars, i),
+        c @ ('\'' | '"') => skip_quoted(chars, i, c),
+        '`' if db == DatabaseType::MySQL => skip_quoted(chars, i, '`'),
+        '[' if db == DatabaseType::SqlServer => skip_quoted(chars, i, ']'),
+        '$' if db == DatabaseType::PostgreSQL => skip_dollar_quoted(chars, i),
+        _ => return None,
+    })
+}
+
 /// Upper-cased words of `sql` that sit outside string literals, quoted
 /// identifiers and comments, in order of appearance.
 pub(crate) fn bare_words(db: DatabaseType, sql: &str) -> Vec<String> {
@@ -83,28 +192,20 @@ pub(crate) fn bare_words(db: DatabaseType, sql: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        i = match c {
-            '-' if next == Some('-') => skip_line(&chars, i),
-            '#' if db == DatabaseType::MySQL => skip_line(&chars, i),
-            '/' if next == Some('*') => skip_block_comment(&chars, i),
-            '\'' | '"' => skip_quoted(&chars, i, c),
-            '`' if db == DatabaseType::MySQL => skip_quoted(&chars, i, '`'),
-            '[' if db == DatabaseType::SqlServer => skip_quoted(&chars, i, ']'),
-            '$' if db == DatabaseType::PostgreSQL => skip_dollar_quoted(&chars, i),
-            c if is_word_char(c) => {
-                let end = word_end(&chars, i);
-                words.push(
-                    chars[i..end]
-                        .iter()
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect(),
-                );
-                end
-            }
-            _ => i + 1,
-        };
+        if let Some(end) = skip_opaque(db, &chars, i) {
+            i = end;
+        } else if is_word_char(chars[i]) {
+            let end = word_end(&chars, i);
+            words.push(
+                chars[i..end]
+                    .iter()
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect(),
+            );
+            i = end;
+        } else {
+            i += 1;
+        }
     }
     words
 }
@@ -274,11 +375,53 @@ mod tests {
             SqlServer,
             "UPDATE [output] SET a = 'OUTPUT'"
         ));
+        // These used to run without showing the rows.
+        assert!(is_row_producing(
+            SqlServer,
+            "SET NOCOUNT ON\nSELECT * FROM t"
+        ));
+        assert!(is_row_producing(SqlServer, "USE other; SELECT * FROM t"));
+        assert!(is_row_producing(
+            SqlServer,
+            "INSERT INTO t VALUES (';'); SELECT SCOPE_IDENTITY()"
+        ));
+        assert!(!is_row_producing(SqlServer, "USE other"));
         assert!(!is_row_producing(
             SqlServer,
-            "SET ROWCOUNT 10; SELECT * FROM t"
+            "INSERT INTO t SELECT * FROM u;"
         ));
-        assert!(!is_row_producing(SqlServer, "USE other; SELECT * FROM t"));
+    }
+
+    #[test]
+    fn go_splits_a_script_into_batches() {
+        let batch = |first_line, sql: &str, repeat| Batch {
+            first_line,
+            sql: sql.to_string(),
+            repeat,
+        };
+        assert_eq!(split_go_batches("SELECT 1"), [batch(0, "SELECT 1", 1)]);
+        assert_eq!(
+            split_go_batches("USE a\nGO\nSELECT 1\n go 2 -- twice\n\nSELECT 2\nGO;"),
+            [
+                batch(0, "USE a\n", 1),
+                batch(2, "SELECT 1\n", 2),
+                batch(4, "\nSELECT 2\n", 1),
+            ]
+        );
+        // Not separators: inside a literal, a comment, or part of a name.
+        for whole in [
+            "SELECT 'a\nGO\nb'",
+            "/*\nGO\n*/ SELECT 1",
+            "SELECT 1 AS\ngoal",
+            "SELECT ñ\nGOTO x",
+        ] {
+            assert_eq!(split_go_batches(whole), [batch(0, whole, 1)], "{whole}");
+        }
+        assert_eq!(
+            split_go_batches("SELECT 1 -- x\nGO\n"),
+            [batch(0, "SELECT 1 -- x\n", 1)]
+        );
+        assert!(split_go_batches("GO\n-- nothing").is_empty());
     }
 
     #[test]

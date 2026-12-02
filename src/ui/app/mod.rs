@@ -9,6 +9,7 @@ mod persistence;
 mod query_results;
 mod query_run;
 mod schema_handlers;
+mod script_schema;
 mod spawns;
 mod tabs;
 #[cfg(test)]
@@ -36,6 +37,12 @@ pub enum AppMessage {
     CatalogsLoaded {
         conn_name: String,
         catalogs: Vec<crate::core::models::Catalog>,
+    },
+    /// A database's schemas could not be loaded.
+    CatalogFailed {
+        conn_name: String,
+        catalog: String,
+        error: String,
     },
     SchemasLoaded {
         conn_name: String,
@@ -238,7 +245,13 @@ pub enum AppMessage {
         sql: String,
     },
     DdlExecuted {
+        tab_id: TabId,
         query: String,
+    },
+    /// A script ran to its end after switching database with `USE`.
+    DatabaseUsed {
+        tab_id: TabId,
+        database: String,
     },
     Connected {
         adapter: Arc<dyn DatabaseAdapter>,
@@ -348,6 +361,10 @@ pub struct App {
     /// one shared list, so it has to be rebuilt whenever another tab or
     /// sub-view comes to the front.
     diagnostics_view: Option<(TabId, Option<SubView>)>,
+    /// Script whose schema picker opens once its connection's list arrives.
+    pending_schema_picker: Option<TabId>,
+    /// Databases whose schemas are being loaded, by connection.
+    catalogs_loading: std::collections::HashSet<(String, String)>,
 }
 
 impl App {
@@ -364,6 +381,8 @@ impl App {
             cache_dir,
             next_run_id: 0,
             diagnostics_view: None,
+            pending_schema_picker: None,
+            catalogs_loading: std::collections::HashSet::new(),
         }
     }
 
@@ -577,80 +596,6 @@ impl App {
         self.state.overlay = Some(Overlay::ScriptConnection);
     }
 
-    fn open_script_schema_picker(&mut self) {
-        let Some(tab) = self.state.active_tab() else {
-            return;
-        };
-        if !matches!(tab.kind, TabKind::Script { .. }) {
-            self.state.status_message = "Schema selection applies to script tabs".to_string();
-            return;
-        }
-        let current = tab.kind.schema_override().map(|s| s.to_string());
-        let Some(conn_name) = tab.kind.conn_name().map(|c| c.to_string()) else {
-            self.state.status_message = "Assign a connection to this script first".to_string();
-            return;
-        };
-
-        let mut schemas: Vec<String> = self
-            .state
-            .engine
-            .metadata_indexes
-            .get(&conn_name)
-            .map(|idx| idx.all_schemas().iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-        schemas.sort();
-
-        if schemas.is_empty() {
-            // Metadata has not been loaded for this connection yet.
-            self.spawn_load_schemas(&conn_name);
-            self.state.status_message = "Loading schemas — try again in a moment".to_string();
-            return;
-        }
-
-        let mut picker = crate::ui::state::ScriptSchemaPicker::new(schemas);
-        if let Some(cur) = current
-            && let Some(pos) = picker.schemas.iter().position(|s| *s == cur)
-        {
-            picker.cursor = pos + 1;
-        }
-
-        self.state.dialogs.script_schema_picker = Some(picker);
-        self.state.overlay = Some(Overlay::ScriptSchema);
-    }
-
-    fn set_script_schema(&mut self, schema: Option<String>) {
-        let Some(tab) = self.state.active_tab_mut() else {
-            return;
-        };
-        if let TabKind::Script {
-            schema: ref mut tab_schema,
-            ..
-        } = tab.kind
-        {
-            *tab_schema = schema.clone();
-        }
-        // Point completion and the semantic analyzer at the same schema, so
-        // unqualified names in this script resolve where it will run.
-        let conn_name = self
-            .state
-            .active_tab()
-            .and_then(|tab| tab.kind.conn_name().map(|c| c.to_string()));
-        let effective = schema
-            .clone()
-            .or_else(|| self.state.conn.current_schema.clone());
-        if let Some(cn) = conn_name
-            && let Some(target) = effective
-            && let Some(idx) = self.state.engine.metadata_indexes.get_mut(&cn)
-        {
-            idx.set_current_schema(&target);
-        }
-
-        self.state.status_message = match schema {
-            Some(s) => format!("Script schema: {s}"),
-            None => "Script schema: follows connection".to_string(),
-        };
-    }
-
     fn set_script_connection(&mut self, conn_name: &str) {
         if !self.adapters.contains_key(conn_name) {
             self.connect_by_name(conn_name);
@@ -660,15 +605,16 @@ impl App {
                 conn_name: ref mut cn,
                 ref file_path,
                 ref name,
-                ..
+                ref mut schema,
             } = tab.kind
         {
+            let key = script_schema::script_key(name, file_path.as_deref());
+            // A schema of the previous connection means nothing on this one.
+            if cn.as_deref() != Some(conn_name) {
+                *schema = None;
+                persistence::save_script_schema(key, None);
+            }
             *cn = Some(conn_name.to_string());
-            // Use file_path (with collection prefix) as key, fallback to name
-            let key = file_path
-                .as_ref()
-                .map(|fp| fp.strip_suffix(".sql").unwrap_or(fp))
-                .unwrap_or(name);
             save_script_connection(key, conn_name);
         }
 
@@ -689,11 +635,13 @@ impl App {
     }
     fn open_template_script(&mut self, conn_name: &str, schema: &str, obj_type: &str) {
         let db_type = self.db_type_of(conn_name).or(self.state.conn.db_type);
-        // PostgreSQL cannot name another database in SQL: the template says
-        // `schema.object` and the script tab is pointed at `database.schema`
-        // so it runs on that database.
+        // PostgreSQL cannot name another database in SQL, and SQL Server
+        // refuses to in `CREATE VIEW`: the template says `schema.object` and
+        // the script tab is pointed at `database.schema` so it runs there.
         let (tab_schema, schema) = match (db_type, schema.rsplit_once('.')) {
-            (Some(DatabaseType::PostgreSQL), Some((_, bare))) => (Some(schema.to_string()), bare),
+            (Some(DatabaseType::PostgreSQL | DatabaseType::SqlServer), Some((_, bare))) => {
+                (Some(schema.to_string()), bare)
+            }
             _ => (None, schema),
         };
         let template = match (obj_type, db_type) {
@@ -763,6 +711,7 @@ impl App {
             .state
             .active_tab()
             .map(|tab| (tab.id, tab.active_sub_view.clone()));
+        self.sync_script_schema();
         if view != self.diagnostics_view {
             self.diagnostics_view = view;
             self.state.engine.diagnostic_hover = None;

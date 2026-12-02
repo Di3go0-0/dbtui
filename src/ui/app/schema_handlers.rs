@@ -20,6 +20,7 @@ impl App {
             return;
         };
         self.replace_subtree_of(idx);
+        self.catalogs_loading.retain(|(conn, _)| *conn != conn_name);
 
         if catalogs.is_empty() {
             let depth = self.state.sidebar.tree[idx].depth() + 1;
@@ -28,6 +29,13 @@ impl App {
                 .tree
                 .insert(idx + 1, TreeNode::Empty { depth });
             return;
+        }
+
+        // Only SQL Server lets a statement name another database.
+        if self.state.db_type_of(&conn_name) == Some(DatabaseType::SqlServer)
+            && let Some(index) = self.state.engine.metadata_indexes.get_mut(&conn_name)
+        {
+            index.set_catalogs(catalogs.iter().map(|c| c.name.as_str()));
         }
 
         // The database the connection opened is what the user came for:
@@ -46,8 +54,12 @@ impl App {
             .tree
             .splice(insert_pos..insert_pos, batch);
         if let Some(own) = own {
+            self.catalogs_loading
+                .insert((conn_name.clone(), own.clone()));
             self.spawn_load_catalog_schemas(&conn_name, &own);
         }
+        self.load_script_catalogs(&conn_name);
+        self.open_pending_schema_picker(&conn_name);
     }
 
     /// The listed database the connection opened: what the driver reports,
@@ -71,7 +83,7 @@ impl App {
             })?;
         catalogs
             .iter()
-            .find(|c| c.name == wanted)
+            .find(|c| c.name.eq_ignore_ascii_case(&wanted))
             .map(|c| c.name.clone())
     }
 
@@ -264,7 +276,7 @@ impl App {
                         .engine
                         .metadata_indexes
                         .get(&conn_name)
-                        .is_none_or(|idx| idx.current_schema().is_none())
+                        .is_none_or(|idx| idx.default_schema().is_none())
             });
             if let Some(ref us) = user_schema {
                 if let Some(idx) = self.state.engine.metadata_indexes.get_mut(&conn_name) {
@@ -341,8 +353,14 @@ impl App {
                 self.spawn_load_remaining_schemas(&conn_name, other_schemas, labels);
             }
         }
+        if let Some(catalog) = catalog {
+            self.catalogs_loading.remove(&(conn_name.clone(), catalog));
+        }
         self.state.status_message = format!("Schemas loaded for {conn_name} - F to filter");
         self.finish_loading();
+        self.open_pending_schema_picker(&conn_name);
+        // Nothing else re-checks the script that was waiting for this.
+        self.refresh_active_diagnostics();
     }
 
     /// Handle the CompileResult message: update editors and show success/error.

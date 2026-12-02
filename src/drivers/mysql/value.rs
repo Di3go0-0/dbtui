@@ -3,14 +3,14 @@
 //! User statements are sent with the text protocol (see `exec`), where the
 //! server renders every value itself — the same text the `mysql` client
 //! prints. That sidesteps the binary-protocol decoders entirely, and with
-//! them the cases they get wrong or panic on in sqlx 0.7: `FLOAT` read as an
+//! them the cases they got wrong or panicked on: `FLOAT` read as an
 //! 8-byte double, `YEAR`, `TIME` beyond 24 hours or negative, zero and
 //! partial-zero dates, and fractional seconds.
 //!
 //! Only two families still need work on the client: binary strings, which are
 //! shown as hex instead of mojibake, and `BIT`, which arrives as raw bytes.
 
-use sqlx::{Row, TypeInfo, ValueRef};
+use sqlx::{MySql, Row, Type, TypeInfo, ValueRef};
 
 /// Bytes of a binary value shown in full; longer ones are abbreviated.
 const HEX_FULL_LIMIT: usize = 32;
@@ -23,7 +23,13 @@ pub(super) fn mysql_value_to_string(row: &sqlx::mysql::MySqlRow, idx: usize) -> 
     let Ok(raw) = row.try_get_raw(idx) else {
         return "NULL".to_string();
     };
-    let type_name = raw.type_info().name().to_uppercase();
+    // The name alone calls text in a `_bin` collation, and everything in
+    // information_schema, VARBINARY; its collation tells them apart.
+    let type_name = if <str as Type<MySql>>::compatible(&raw.type_info()) {
+        "VARCHAR".to_string()
+    } else {
+        raw.type_info().name().to_uppercase()
+    };
     // The raw bytes are taken instead of asking `is_null()`: sqlx reports zero
     // dates as NULL, while the server sent a real `0000-00-00`.
     match <&[u8] as sqlx::Decode<sqlx::MySql>>::decode(raw) {

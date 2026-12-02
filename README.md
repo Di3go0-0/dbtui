@@ -37,7 +37,7 @@ The binary will be at `target/release/dbtui`.
 
 ### Dependencies
 
-- Rust 2024 edition
+- Rust 1.94 or newer (2024 edition)
 - A C compiler — the Oracle driver builds a vendored copy of ODPI-C
 - For clipboard support: `wl-copy` (Wayland), `xclip`, or `xsel`
 - To *connect* to Oracle: the Oracle Instant Client libraries, which are loaded
@@ -212,6 +212,13 @@ is listed, the one the connection points at expands by itself, and the others
 get their own connection pool the first time they are expanded. Schemas are
 named `database.schema` wherever a schema is picked.
 
+Each script can run against its own database: `<Space>C` in a script lists the
+databases of its connection, and the choice is shown as `database.schema@connection`
+in the status bar, remembered with the script, and never affects other scripts.
+On SQL Server a script can also say `USE other` — it moves with it — or name any
+object in full (`database.schema.table`, completed as you type), and `GO` lines
+split it into batches.
+
 ## Themes
 
 Switch themes with `<Space>t`:
@@ -256,6 +263,7 @@ Configuration and scripts are stored in the XDG data directory:
   scripts/           — SQL script files
   object_filters.json — Saved schema/object filters
   script_connections.json — Script-to-connection mappings
+  script_schemas.json — Script-to-schema (or database) mappings
   bind_variables.json    — Persisted bind variable values
   theme.txt          — Selected theme
 ```

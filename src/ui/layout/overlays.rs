@@ -1046,7 +1046,11 @@ pub(super) fn render_script_schema_picker(
     frame.render_widget(ratatui::widgets::Clear, popup);
 
     let block = Block::default()
-        .title(" Script Schema ")
+        .title(if picker.picks_databases {
+            " Script Database "
+        } else {
+            " Script Schema "
+        })
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.accent))
         .style(Style::default().bg(theme.dialog_bg));
@@ -1064,11 +1068,16 @@ pub(super) fn render_script_schema_picker(
                     .add_modifier(Modifier::ITALIC),
             ),
         ]))];
-    items.extend(picker.schemas.iter().map(|name| {
+    items.extend(picker.entries.iter().map(|entry| {
+        let (indent, icon) = if entry.indented {
+            ("    ", "\u{25cb} ")
+        } else {
+            ("  ", "\u{25cf} ")
+        };
         ratatui::widgets::ListItem::new(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("\u{25cf} ", Style::default().fg(theme.conn_connected)),
-            Span::styled(name.as_str(), Style::default().fg(theme.topbar_fg)),
+            Span::raw(indent),
+            Span::styled(icon, Style::default().fg(theme.conn_connected)),
+            Span::styled(entry.label.as_str(), Style::default().fg(theme.topbar_fg)),
         ]))
     }));
 

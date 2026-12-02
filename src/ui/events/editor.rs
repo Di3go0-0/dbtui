@@ -294,6 +294,7 @@ pub(super) fn update_completion(state: &mut AppState) -> Option<Action> {
 pub(crate) fn update_completion_impl(state: &mut AppState, force: bool) -> Option<Action> {
     use crate::sql_engine::analyzer::SemanticAnalyzer;
     use crate::sql_engine::completion::{CompletionItemKind, CompletionProvider};
+    use crate::sql_engine::context::CursorContext;
     use crate::sql_engine::dialect;
     use crate::sql_engine::tokenizer;
     use crate::ui::completion::{CompletionItem, CompletionKind, CompletionState};
@@ -423,8 +424,8 @@ pub(crate) fn update_completion_impl(state: &mut AppState, force: bool) -> Optio
     // Determine if this is a table reference context (FROM/JOIN) for alias generation
     let is_table_ref = matches!(
         ctx.cursor_context,
-        crate::sql_engine::context::CursorContext::TableRef
-            | crate::sql_engine::context::CursorContext::SchemaDot {
+        CursorContext::TableRef
+            | CursorContext::SchemaDot {
                 in_table_ref: true,
                 ..
             }
@@ -435,10 +436,7 @@ pub(crate) fn update_completion_impl(state: &mut AppState, force: bool) -> Optio
     // Star expansion: when cursor is on `*` in a SELECT list and columns
     // are available, offer to replace `*` with the actual column list.
     let star_expansion_items: Vec<CompletionItem> = if star_mode
-        && matches!(
-            ctx.cursor_context,
-            crate::sql_engine::context::CursorContext::SelectList
-        )
+        && matches!(ctx.cursor_context, CursorContext::SelectList)
         && !ctx.available_columns.is_empty()
     {
         let multiple_tables = ctx.table_refs.len() > 1;
@@ -543,56 +541,21 @@ pub(crate) fn update_completion_impl(state: &mut AppState, force: bool) -> Optio
     };
 
     // Trigger on-demand column loading for SET clause (UPDATE table SET ...)
-    let set_table_cache =
-        if let crate::sql_engine::context::CursorContext::SetClause { ref target_table } =
-            ctx.cursor_context
-        {
-            let has_cols = ctx
-                .columns_for(&target_table.name, &|s| dialect_box.normalize_identifier(s))
-                .is_empty();
-            if has_cols {
-                resolve_table_for_cache(state, &lines, &target_table.name, metadata_idx).and_then(
-                    |(schema, table)| {
-                        let key = format!("{}.{}", schema.to_uppercase(), table.to_uppercase());
-                        if !state.engine.column_cache.contains_key(&key)
-                            && !metadata_idx.has_columns_cached(&schema, &table)
-                        {
-                            Some(Action::CacheColumns { schema, table })
-                        } else {
-                            None
-                        }
-                    },
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-    let cache_action = if items.is_empty() && has_dot {
-        let before = &lines[block_row][..col.min(lines[block_row].len())];
-        if let Some((table_ref, _)) = tokenizer::identifier_before_dot(before) {
-            if metadata_idx.is_known_schema(table_ref) {
-                // Schema is known but has no objects loaded yet -- trigger on-demand load
-                Some(Action::CacheSchemaObjects {
-                    schema: table_ref.to_string(),
-                })
-            } else {
-                // Not a schema -- try to resolve as table/alias for column loading
-                resolve_table_for_cache(state, &lines, table_ref, metadata_idx).and_then(
-                    |(schema, table)| {
-                        let key = format!("{}.{}", schema.to_uppercase(), table.to_uppercase());
-                        if !state.engine.column_cache.contains_key(&key)
-                            && !metadata_idx.has_columns_cached(&schema, &table)
-                        {
-                            Some(Action::CacheColumns { schema, table })
-                        } else {
-                            None
-                        }
-                    },
-                )
-            }
+    let set_table_cache = if let CursorContext::SetClause { ref target_table } = ctx.cursor_context
+    {
+        let has_cols = ctx
+            .columns_for(&target_table.name, &|s| dialect_box.normalize_identifier(s))
+            .is_empty();
+        if has_cols {
+            resolve_table_for_cache(state, &lines, &target_table.name, metadata_idx).and_then(
+                |(schema, table)| {
+                    if !metadata_idx.has_columns_cached(&schema, &table) {
+                        Some(Action::CacheColumns { schema, table })
+                    } else {
+                        None
+                    }
+                },
+            )
         } else {
             None
         }
@@ -600,11 +563,48 @@ pub(crate) fn update_completion_impl(state: &mut AppState, force: bool) -> Optio
         None
     };
 
+    let cache_action = match &ctx.cursor_context {
+        _ if !items.is_empty() || !has_dot => None,
+        CursorContext::CatalogDot { catalog } => Some(Action::LoadCompletionCatalog {
+            catalog: catalog.clone(),
+        }),
+        // Schema is known but has no objects loaded yet -- trigger on-demand load
+        CursorContext::SchemaDot { schema_name, .. } => Some(Action::CacheSchemaObjects {
+            schema: schema_name.clone(),
+        }),
+        CursorContext::ColumnDot { table_ref } => {
+            // The query says which table the name stands for, database and
+            // schema included; the index is only asked when it does not.
+            let normalized = dialect_box.normalize_identifier(table_ref);
+            ctx.table_refs
+                .iter()
+                .find(|t| {
+                    let name = t
+                        .reference
+                        .alias
+                        .as_ref()
+                        .unwrap_or(&t.reference.qualified_name.name);
+                    t.reference.function_call.is_none()
+                        && dialect_box.normalize_identifier(name) == normalized
+                })
+                .and_then(|t| {
+                    Some((
+                        t.resolved_schema.clone()?,
+                        t.reference.qualified_name.name.clone(),
+                    ))
+                })
+                .or_else(|| resolve_table_for_cache(state, &lines, table_ref, metadata_idx))
+                .filter(|(schema, table)| !metadata_idx.has_columns_cached(schema, table))
+                .map(|(schema, table)| Action::CacheColumns { schema, table })
+        }
+        _ => None,
+    };
+
     // On-demand package member loading: when the cursor is sitting after
     // schema.package. (or pkg.) and the metadata index has no cached
     // members for that package, fire a load. The next keystroke / refresh
     // will see the populated cache.
-    let pkg_cache_action = if let crate::sql_engine::context::CursorContext::PackageDot {
+    let pkg_cache_action = if let CursorContext::PackageDot {
         ref schema,
         ref package,
     } = ctx.cursor_context
@@ -632,49 +632,44 @@ pub(crate) fn update_completion_impl(state: &mut AppState, force: bool) -> Optio
     // On-demand table-function return-column loading: when the cursor is
     // at `alias.<cursor>` and `alias` resolves to a TABLE(pkg.fn()) ref
     // whose pseudo-columns haven't been cached yet, fire a load.
-    let fn_cols_action =
-        if let crate::sql_engine::context::CursorContext::ColumnDot { ref table_ref } =
-            ctx.cursor_context
-        {
-            let normalized = dialect_box.normalize_identifier(table_ref);
-            ctx.table_refs
-                .iter()
-                .find(|t| {
-                    t.reference
-                        .alias
-                        .as_ref()
-                        .map(|a| dialect_box.normalize_identifier(a) == normalized)
-                        .unwrap_or(false)
-                        || dialect_box.normalize_identifier(&t.reference.qualified_name.name)
-                            == normalized
-                })
-                .and_then(|t| t.reference.function_call.as_ref())
-                .and_then(|fc| {
-                    if metadata_idx.has_function_return_columns_cached(
-                        fc.schema.as_deref(),
-                        fc.package.as_deref(),
-                        &fc.function,
-                    ) {
-                        None
-                    } else {
-                        Some(Action::LoadFunctionReturnColumns {
-                            schema: fc.schema.clone(),
-                            package: fc.package.clone(),
-                            function: fc.function.clone(),
-                        })
-                    }
-                })
-        } else {
-            None
-        };
+    let fn_cols_action = if let CursorContext::ColumnDot { ref table_ref } = ctx.cursor_context {
+        let normalized = dialect_box.normalize_identifier(table_ref);
+        ctx.table_refs
+            .iter()
+            .find(|t| {
+                t.reference
+                    .alias
+                    .as_ref()
+                    .map(|a| dialect_box.normalize_identifier(a) == normalized)
+                    .unwrap_or(false)
+                    || dialect_box.normalize_identifier(&t.reference.qualified_name.name)
+                        == normalized
+            })
+            .and_then(|t| t.reference.function_call.as_ref())
+            .and_then(|fc| {
+                if metadata_idx.has_function_return_columns_cached(
+                    fc.schema.as_deref(),
+                    fc.package.as_deref(),
+                    &fc.function,
+                ) {
+                    None
+                } else {
+                    Some(Action::LoadFunctionReturnColumns {
+                        schema: fc.schema.clone(),
+                        package: fc.package.clone(),
+                        function: fc.function.clone(),
+                    })
+                }
+            })
+    } else {
+        None
+    };
 
     // On-demand column loading for tables in scope when in SelectList/Predicate
     // context — ensures columns are available even without typing "alias."
     let scope_cols_action = if matches!(
         ctx.cursor_context,
-        crate::sql_engine::context::CursorContext::SelectList
-            | crate::sql_engine::context::CursorContext::Predicate
-            | crate::sql_engine::context::CursorContext::OrderGroupBy
+        CursorContext::SelectList | CursorContext::Predicate | CursorContext::OrderGroupBy
     ) && ctx.available_columns.is_empty()
     {
         // Find the first table ref whose columns aren't cached and trigger load
@@ -820,8 +815,7 @@ fn toggle_block_comment(
         trimmed.starts_with("--")
     });
 
-    for r in start_row..=end {
-        let line = &editor.lines[r];
+    for line in &mut editor.lines[start_row..=end] {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
 
@@ -834,7 +828,7 @@ fn toggle_block_comment(
                 let mut new_line = String::with_capacity(line.len());
                 new_line.push_str(&line[..indent]);
                 new_line.push_str(rest);
-                editor.lines[r] = new_line;
+                *line = new_line;
             }
         } else {
             // Comment
@@ -843,7 +837,7 @@ fn toggle_block_comment(
                 new_line.push_str(&line[..indent]);
                 new_line.push_str("-- ");
                 new_line.push_str(trimmed);
-                editor.lines[r] = new_line;
+                *line = new_line;
             }
         }
     }
@@ -935,6 +929,23 @@ const RESERVED_ALIAS_WORDS: &[&str] = &[
     "NO",
     "GO",
 ];
+
+/// The part of a table label an alias is made from: its name, without the
+/// schema or the brackets, and with nothing an alias could not contain.
+fn alias_source(label: &str) -> String {
+    let name = match label.strip_suffix(']') {
+        Some(inner) => &inner[inner.rfind('[').map_or(0, |i| i + 1)..],
+        None => label.rsplit('.').next().unwrap_or(label),
+    };
+    let source: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    match source.trim_start_matches(|c: char| !c.is_alphabetic()) {
+        "" => "t".to_string(),
+        source => source.to_string(),
+    }
+}
 
 fn generate_table_alias(table_name: &str, existing: &[String]) -> String {
     let lower = table_name.to_lowercase();
@@ -1050,7 +1061,7 @@ pub(super) fn accept_completion(
         _ if needs_parens => (format!("{}()", item.label), true),
         // Tables/Views in FROM/JOIN context: append auto-generated alias
         CompletionKind::Table | CompletionKind::View if cmp.table_ref_context => {
-            let alias = generate_table_alias(&item.label, &cmp.existing_aliases);
+            let alias = generate_table_alias(&alias_source(&item.label), &cmp.existing_aliases);
             (format!("{} {alias}", item.label), false)
         }
         _ => (item.label, false),
@@ -1094,6 +1105,15 @@ pub(super) fn accept_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_comes_from_the_table_name_alone() {
+        assert_eq!(alias_source("sales.Orders"), "Orders");
+        assert_eq!(alias_source("[my schema].[Order Details]"), "Order_Details");
+        assert_eq!(alias_source("[Order]"), "Order");
+        assert_eq!(alias_source("2024_sales"), "sales");
+        assert_eq!(alias_source("__"), "t");
+    }
 
     #[test]
     fn alias_single_word() {

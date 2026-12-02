@@ -5,6 +5,7 @@
 //! ```text
 //! DBTUI_TEST_POSTGRES=host:port:user:password:database \
 //! DBTUI_TEST_MYSQL=host:port:user:password:database \
+//! DBTUI_TEST_MSSQL=host:port:user:password:database \
 //!     cargo test live_ -- --ignored --nocapture
 //! ```
 //!
@@ -354,6 +355,22 @@ async fn live_mysql() {
     assert_eq!(cell(&rows, 1, 1), "NULL");
     assert_eq!(cell(&rows, 1, 4), "-01:30:00");
 
+    // Text stays text whatever its collation; binary is hex.
+    run(
+        db,
+        "CREATE TABLE dbtui_live.b (a VARCHAR(9) COLLATE utf8mb4_bin, \
+           c VARBINARY(9), d TEXT COLLATE utf8mb4_bin, e BLOB, f CHAR(3) COLLATE utf8mb4_bin)",
+    )
+    .await;
+    run(
+        db,
+        "INSERT INTO dbtui_live.b VALUES ('José', 'ab', 'tx', 'cd', 'xyz')",
+    )
+    .await;
+    let mixed = run(db, "SELECT * FROM dbtui_live.b").await;
+    assert_eq!(mixed.rows, [["José", "0x6162", "tx", "0x6364", "xyz"]]);
+    run(db, "DROP TABLE dbtui_live.b").await;
+
     // An empty result still has headers.
     let empty = run(db, "SELECT id, note FROM dbtui_live.t WHERE 1 = 0").await;
     assert_eq!(empty.columns, ["id", "note"]);
@@ -395,6 +412,194 @@ async fn live_mysql() {
     assert!(columns[0].is_primary_key);
     let ddl = db.get_table_ddl("dbtui_live", "t").await.expect("ddl");
     assert!(ddl.contains("CREATE TABLE"), "{ddl}");
+    assert!(!db.get_schemas().await.expect("schemas").is_empty());
+    assert_eq!(db.get_tables("dbtui_live").await.expect("tables").len(), 1);
+    assert_eq!(
+        db.get_procedures("dbtui_live").await.expect("procs").len(),
+        1
+    );
+    db.get_views("sys").await.expect("views");
+    db.get_functions("sys").await.expect("functions");
+    db.get_indexes("dbtui_live").await.expect("indexes");
+    db.get_triggers("sys").await.expect("triggers");
+    db.get_events("dbtui_live").await.expect("events");
+    db.get_source_code("dbtui_live", "list_ids", "PROCEDURE")
+        .await
+        .expect("source");
 
     run(db, "DROP DATABASE dbtui_live").await;
+}
+
+#[tokio::test]
+#[ignore = "needs DBTUI_TEST_MSSQL"]
+async fn live_mssql() {
+    let Some(adapter) = connect("DBTUI_TEST_MSSQL", DatabaseType::SqlServer).await else {
+        return;
+    };
+    let db = adapter.as_ref();
+    let own = db
+        .current_database()
+        .expect("the server names the database");
+
+    for (name, word) in [("dbtui live a", "from a"), ("dbtui_live_b", "from b")] {
+        run(db, &format!("DROP DATABASE IF EXISTS [{name}]")).await;
+        run(db, &format!("CREATE DATABASE [{name}]")).await;
+        run(
+            db,
+            &format!(
+                "CREATE TABLE [{name}].dbo.notes (id int PRIMARY KEY, word nvarchar(20) NULL)"
+            ),
+        )
+        .await;
+        run(
+            db,
+            &format!("INSERT INTO [{name}].dbo.notes VALUES (1, N'{word}')"),
+        )
+        .await;
+    }
+    let (a, b) = (Some("dbtui live a.dbo"), Some("dbtui_live_b.dbo"));
+
+    // The script's database decides what an unqualified name means, one
+    // script after the other on the same connection.
+    for _ in 0..3 {
+        for (schema, word) in [(a, "from a"), (b, "from b")] {
+            let rows = stream(db, "SELECT word FROM notes", schema)
+                .await
+                .expect("unqualified name resolves in the script's database");
+            assert_eq!(rows.rows, [[word]]);
+        }
+        stream(db, "SELECT word FROM notes", None)
+            .await
+            .expect_err("the connection's own database has no such table");
+    }
+
+    // Any database is reachable by its three-part name.
+    let both = run(
+        db,
+        "SELECT a.word, b.word FROM [dbtui live a].dbo.notes a \
+         JOIN dbtui_live_b..notes b ON a.id = b.id",
+    )
+    .await;
+    assert_eq!(both.rows, [["from a", "from b"]]);
+
+    // `USE` works within a script, shows its rows, and never leaks.
+    for script in [
+        "USE dbtui_live_b; SELECT word FROM notes",
+        "USE dbtui_live_b\nSELECT word FROM notes",
+        "USE dbtui_live_b\nGO\nSELECT word FROM notes\nGO",
+        "DECLARE @x int = 1; USE dbtui_live_b; SELECT word FROM notes",
+    ] {
+        let rows = run(db, script).await;
+        assert_eq!(rows.rows, [["from b"]], "{script}");
+        for _ in 0..5 {
+            let here = run(db, "SELECT DB_NAME()").await;
+            assert_eq!(cell(&here, 0, 0), own, "leaked by {script}");
+        }
+    }
+
+    // Options do not leak either, and what follows them is shown.
+    let one = run(db, "SET ROWCOUNT 1; SELECT name FROM sys.databases").await;
+    assert_eq!(one.rows.len(), 1);
+    run(db, "SET ROWCOUNT 1\nGO\nSELECT 1").await;
+    for _ in 0..5 {
+        let all = run(db, "SELECT name FROM sys.databases").await;
+        assert!(all.rows.len() > 1, "SET ROWCOUNT leaked");
+    }
+
+    // A transaction left open is reported and rolled back.
+    let err = stream(
+        db,
+        "BEGIN TRAN; UPDATE notes SET word = 'lost'; SELECT 1",
+        b,
+    )
+    .await
+    .expect_err("open transaction");
+    assert!(err.to_string().contains("transaction open"), "{err}");
+    let rows = stream(db, "SELECT word FROM notes", b)
+        .await
+        .expect("select");
+    assert_eq!(rows.rows, [["from b"]]);
+    stream(
+        db,
+        "BEGIN TRAN; UPDATE notes SET word = 'kept'; COMMIT; SELECT 1",
+        b,
+    )
+    .await
+    .expect("closed transaction");
+
+    // DML counts, rows of a later statement, MERGE with its semicolon.
+    let updated = stream(db, "UPDATE notes SET word = 'x'", b)
+        .await
+        .expect("dml");
+    assert!(cell(&updated, 0, 0).contains("1 row"), "{updated:?}");
+    let inserted = stream(
+        db,
+        "INSERT INTO notes VALUES (2, N'José'); SELECT word FROM notes WHERE id = 2",
+        b,
+    )
+    .await
+    .expect("insert and select");
+    assert_eq!(inserted.rows, [["José"]]);
+    stream(
+        db,
+        "MERGE notes AS t USING (SELECT 2 AS id) s ON t.id = s.id \
+         WHEN MATCHED THEN DELETE;",
+        b,
+    )
+    .await
+    .expect("merge");
+
+    // Errors land on their line of the script, batches included.
+    let err = stream(db, "SELECT 1\nGO\n\nSELECT 1 FROM nope", b)
+        .await
+        .expect_err("unknown table");
+    println!("mssql error: {err} at {:?}", err.position());
+    assert_eq!(err.position().map(|p| p.line), Some(4));
+
+    // Modules compile in their own database, again and again.
+    let source = "CREATE PROCEDURE dbo.say AS SELECT word FROM notes";
+    db.execute_for_schema(source, "dbtui_live_b.dbo")
+        .await
+        .expect("create procedure");
+    let stored = db
+        .get_source_code("dbtui_live_b.dbo", "say", "PROCEDURE")
+        .await
+        .expect("source");
+    assert!(stored.starts_with("CREATE OR ALTER PROCEDURE"), "{stored}");
+    db.execute_for_schema(&stored, "dbtui_live_b.dbo")
+        .await
+        .expect("recompile");
+    let said = stream(db, "EXEC say", b).await.expect("exec");
+    assert_eq!(said.rows, [["x"]]);
+    db.execute_for_schema("DROP PROCEDURE [dbo].[say]", "dbtui_live_b.dbo")
+        .await
+        .expect("drop");
+
+    // Metadata.
+    let catalogs = db.get_catalogs().await.expect("catalogs");
+    assert!(catalogs.iter().any(|c| c.name == "dbtui live a"));
+    let schemas = db.get_schemas_in("dbtui live a").await.expect("schemas");
+    assert!(schemas.iter().any(|s| s.name == "dbo"), "{schemas:?}");
+    let columns = db
+        .get_columns("dbtui live a.dbo", "notes")
+        .await
+        .expect("columns");
+    assert_eq!(columns.len(), 2);
+    assert!(columns[0].is_primary_key);
+
+    // A database nobody can open is reported by name, not by a hang.
+    let err = stream(db, "SELECT 1", Some("no_such_db.dbo"))
+        .await
+        .expect_err("unknown database");
+    println!("mssql unknown database: {err}");
+
+    // The per-database sessions are idle; dropping needs them gone.
+    for name in ["dbtui live a", "dbtui_live_b"] {
+        run(
+            db,
+            &format!("ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE"),
+        )
+        .await;
+        run(db, &format!("DROP DATABASE [{name}]")).await;
+    }
 }

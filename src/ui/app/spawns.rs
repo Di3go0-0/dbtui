@@ -350,7 +350,13 @@ impl App {
                         .await;
                 }
                 Err(e) => {
-                    let _ = tx.send(AppMessage::Error(e.to_string())).await;
+                    let _ = tx
+                        .send(AppMessage::CatalogFailed {
+                            conn_name: name,
+                            catalog,
+                            error: e.to_string(),
+                        })
+                        .await;
                 }
             }
         });
@@ -726,9 +732,19 @@ impl App {
         let schema = schema.to_string();
         let name = name.to_string();
         let obj_type = obj_type.to_string();
+        // SQL Server refuses a database name in `DROP VIEW/PROCEDURE/...`;
+        // the statement is sent to the schema's own database instead.
+        let written_schema = match (adapter.db_type(), schema.rsplit_once('.')) {
+            (DatabaseType::SqlServer, Some((_, bare))) => bare,
+            _ => schema.as_str(),
+        };
         let sql = format!(
             "DROP {obj_type} {}",
-            crate::sql_engine::quoting::quote_qualified(Some(adapter.db_type()), &schema, &name)
+            crate::sql_engine::quoting::quote_qualified(
+                Some(adapter.db_type()),
+                written_schema,
+                &name
+            )
         );
 
         let sql_clone = sql.clone();

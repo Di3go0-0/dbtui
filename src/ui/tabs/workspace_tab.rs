@@ -250,6 +250,20 @@ impl TabKind {
         }
     }
 
+    /// The schema unqualified names in this tab's editor resolve to, when it
+    /// is not the connection's: a script's override, or the schema a stored
+    /// object lives in.
+    pub fn context_schema(&self) -> Option<&str> {
+        match self {
+            TabKind::Package { schema, .. }
+            | TabKind::Function { schema, .. }
+            | TabKind::Procedure { schema, .. }
+            | TabKind::DbType { schema, .. }
+            | TabKind::Trigger { schema, .. } => Some(schema),
+            _ => self.schema_override(),
+        }
+    }
+
     pub fn icon(&self) -> &str {
         match self {
             TabKind::Script { .. } => "S",

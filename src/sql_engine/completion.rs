@@ -3,9 +3,10 @@
 //! Takes a SemanticContext (produced by the analyzer) and generates ranked,
 //! fuzzy-matched completion items appropriate for the cursor's SQL position.
 
+use crate::core::models::DatabaseType;
 use crate::sql_engine::context::{CursorContext, SemanticContext};
 use crate::sql_engine::dialect::SqlDialect;
-use crate::sql_engine::metadata::{MetadataIndex, ObjectKind};
+use crate::sql_engine::metadata::{MetadataIndex, ObjectEntry, ObjectKind};
 use crate::sql_engine::models::QualifiedName;
 
 // ---------------------------------------------------------------------------
@@ -187,6 +188,19 @@ impl FuzzyPattern {
     }
 }
 
+/// Match `name` and place the highlighted characters where `label` shows it,
+/// behind whatever qualifier or bracket the label adds.
+fn match_label(pat: &FuzzyPattern, name: &str, label: &str) -> Option<MatchResult> {
+    let mut m = pat.matches(name)?;
+    let offset = label
+        .rfind(name)
+        .map_or(0, |at| label[..at].chars().count());
+    for position in &mut m.positions {
+        *position += offset;
+    }
+    Some(m)
+}
+
 fn find_substring(haystack: &[char], needle: &[char]) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
@@ -313,6 +327,7 @@ impl<'a> CompletionProvider<'a> {
             CursorContext::OrderGroupBy => self.complete_order_group(ctx),
             CursorContext::ExecCall => self.complete_exec(ctx),
             CursorContext::DdlObject => self.complete_ddl(ctx),
+            CursorContext::CatalogDot { catalog } => self.complete_catalog_dot(ctx, catalog),
             CursorContext::SchemaDot { schema_name, .. } => {
                 self.complete_schema_dot(ctx, schema_name)
             }
@@ -623,8 +638,8 @@ impl<'a> CompletionProvider<'a> {
             vec![ObjectKind::Procedure, ObjectKind::Function]
         };
 
-        for entry in self.metadata.objects_by_kind(None, &kinds) {
-            if let Some(m) = pat.matches(&entry.display_name) {
+        for (entry, label) in self.reachable_objects(&kinds) {
+            if let Some(m) = match_label(&pat, &entry.display_name, &label) {
                 let kind = match entry.kind {
                     ObjectKind::Procedure => CompletionItemKind::Procedure,
                     ObjectKind::Function => CompletionItemKind::Function,
@@ -632,7 +647,7 @@ impl<'a> CompletionProvider<'a> {
                     _ => CompletionItemKind::Procedure,
                 };
                 items.push(ScoredItem {
-                    label: entry.display_name.clone(),
+                    label,
                     kind,
                     score: m.score + kind.base_priority(),
                     tier: m.tier,
@@ -727,6 +742,17 @@ impl<'a> CompletionProvider<'a> {
         items
     }
 
+    /// Schemas of one database, after `database.`.
+    fn complete_catalog_dot(&self, ctx: &SemanticContext, catalog: &str) -> Vec<ScoredItem> {
+        let pat = FuzzyPattern::new(&ctx.prefix);
+        let mut items = Vec::new();
+        for schema in self.metadata.schemas_in_catalog(catalog) {
+            let label = self.identifier(schema);
+            self.push_schema(schema, label, None, &pat, &mut items);
+        }
+        items
+    }
+
     fn complete_schema_dot(&self, ctx: &SemanticContext, schema_name: &str) -> Vec<ScoredItem> {
         let pat = FuzzyPattern::new(&ctx.prefix);
         let mut items = Vec::new();
@@ -741,7 +767,8 @@ impl<'a> CompletionProvider<'a> {
         ];
 
         for entry in self.metadata.objects_by_kind(Some(schema_name), kinds) {
-            if let Some(m) = pat.matches(&entry.display_name) {
+            let label = self.identifier(&entry.display_name);
+            if let Some(m) = match_label(&pat, &entry.display_name, &label) {
                 let kind = match entry.kind {
                     ObjectKind::Table | ObjectKind::MaterializedView => CompletionItemKind::Table,
                     ObjectKind::View => CompletionItemKind::View,
@@ -751,7 +778,7 @@ impl<'a> CompletionProvider<'a> {
                     _ => CompletionItemKind::Table,
                 };
                 items.push(ScoredItem {
-                    label: entry.display_name.clone(),
+                    label,
                     kind,
                     score: m.score + kind.base_priority(),
                     tier: m.tier,
@@ -952,17 +979,84 @@ impl<'a> CompletionProvider<'a> {
     /// Add schemas matching prefix.
     fn add_schemas(&self, pat: &FuzzyPattern, items: &mut Vec<ScoredItem>) {
         for schema in self.metadata.all_schemas() {
-            if let Some(m) = pat.matches(schema) {
-                items.push(ScoredItem {
-                    label: schema.to_string(),
-                    kind: CompletionItemKind::Schema,
-                    score: m.score + CompletionItemKind::Schema.base_priority(),
-                    tier: m.tier,
-                    match_positions: m.positions,
-                    detail: None,
-                });
+            match (self.metadata.current_catalog(), schema.rsplit_once('.')) {
+                // `database.schema`: the current database's schemas go by
+                // their bare name, the others are not reachable by it.
+                (Some(_), Some((_, bare))) => {
+                    if self.metadata.in_current_catalog(schema) {
+                        let label = self.identifier(bare);
+                        self.push_schema(bare, label, None, pat, items);
+                    }
+                }
+                _ => self.push_schema(schema, schema.to_string(), None, pat, items),
             }
         }
+        for catalog in self.metadata.all_catalogs() {
+            let label = self.identifier(catalog);
+            self.push_schema(catalog, label, Some("database"), pat, items);
+        }
+    }
+
+    fn push_schema(
+        &self,
+        name: &str,
+        label: String,
+        detail: Option<&str>,
+        pat: &FuzzyPattern,
+        items: &mut Vec<ScoredItem>,
+    ) {
+        if let Some(m) = match_label(pat, name, &label) {
+            items.push(ScoredItem {
+                label,
+                kind: CompletionItemKind::Schema,
+                score: m.score + CompletionItemKind::Schema.base_priority(),
+                tier: m.tier,
+                match_positions: m.positions,
+                detail: detail.map(str::to_string),
+            });
+        }
+    }
+
+    /// `name` as it has to be written: SQL Server needs brackets around one
+    /// that is not a plain word.
+    fn identifier(&self, name: &str) -> String {
+        let plain = name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@'))
+            && !name.starts_with(|c: char| c.is_ascii_digit());
+        if self.metadata.db_type() != Some(DatabaseType::SqlServer)
+            || (plain && !crate::sql_engine::tokenizer::is_sql_keyword(&name.to_uppercase()))
+        {
+            return name.to_string();
+        }
+        crate::sql_engine::quoting::quote_ident(Some(DatabaseType::SqlServer), name)
+    }
+
+    /// Objects an unqualified name can reach, with the text that names each:
+    /// where schemas are `database.schema`, those of the current database,
+    /// qualified unless they live in the current schema.
+    fn reachable_objects(&self, kinds: &[ObjectKind]) -> Vec<(&ObjectEntry, String)> {
+        let current = self.metadata.current_schema().unwrap_or_default();
+        self.metadata
+            .objects_by_kind(None, kinds)
+            .into_iter()
+            .filter(|e| self.metadata.in_current_catalog(&e.schema_display))
+            .map(|entry| {
+                let name = self.identifier(&entry.display_name);
+                let label = match (
+                    self.metadata.current_catalog(),
+                    entry.schema_display.rsplit_once('.'),
+                ) {
+                    (Some(_), Some((_, schema)))
+                        if !entry.schema_display.eq_ignore_ascii_case(current) =>
+                    {
+                        format!("{}.{name}", self.identifier(schema))
+                    }
+                    _ => name,
+                };
+                (entry, label)
+            })
+            .collect()
     }
 
     /// Add tables and views matching prefix.
@@ -995,8 +1089,8 @@ impl<'a> CompletionProvider<'a> {
             ObjectKind::View,
             ObjectKind::MaterializedView,
         ];
-        for entry in self.metadata.objects_by_kind(None, kinds) {
-            if let Some(m) = pat.matches(&entry.display_name) {
+        for (entry, label) in self.reachable_objects(kinds) {
+            if let Some(m) = match_label(pat, &entry.display_name, &label) {
                 let kind = if matches!(entry.kind, ObjectKind::View | ObjectKind::MaterializedView)
                 {
                     CompletionItemKind::View
@@ -1004,7 +1098,7 @@ impl<'a> CompletionProvider<'a> {
                     CompletionItemKind::Table
                 };
                 items.push(ScoredItem {
-                    label: entry.display_name.clone(),
+                    label,
                     kind,
                     score: m.score + kind.base_priority(),
                     tier: m.tier,

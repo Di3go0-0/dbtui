@@ -7,6 +7,7 @@
 use sqlparser::ast::{self, SetExpr, Statement, TableFactor, TableWithJoins};
 use sqlparser::parser::Parser;
 
+use crate::core::models::DatabaseType;
 use crate::sql_engine::context::*;
 use crate::sql_engine::dialect::SqlDialect;
 use crate::sql_engine::metadata::MetadataIndex;
@@ -87,11 +88,31 @@ impl<'a> SemanticAnalyzer<'a> {
                 && tokens[i + 1].kind == tokenizer::TokenKind::Dot
                 && tokens[i + 2].kind == tokenizer::TokenKind::Word
             {
+                // Four-part names reach a linked server, which nothing here
+                // knows about.
+                let chain = tokens[i..]
+                    .chunks(2)
+                    .take_while(|c| {
+                        c[0].kind == tokenizer::TokenKind::Word
+                            && c.get(1)
+                                .is_some_and(|t| t.kind == tokenizer::TokenKind::Dot)
+                    })
+                    .count();
+                if chain >= 3 && self.metadata.has_catalogs() {
+                    i += chain * 2 + 1;
+                    continue;
+                }
                 let qualifier = &tokens[i].text;
                 let norm = self.dialect.normalize_identifier(qualifier);
 
                 // Skip if qualifier is a known alias, table, or schema
+                // `OUTPUT inserted.id` names rows, not a table.
+                let is_output_row = self.metadata.db_type() == Some(DatabaseType::SqlServer)
+                    && matches!(norm.as_str(), "inserted" | "deleted");
                 let is_known = ctx.aliases.contains_key(&norm)
+                    || is_output_row
+                    || self.metadata.catalog(qualifier).is_some()
+                    || self.is_unloaded_or_system_schema(qualifier)
                     || self.metadata.is_known_schema(qualifier)
                     || self.metadata.resolve_schema_for(qualifier).is_some();
 
@@ -258,7 +279,11 @@ impl<'a> SemanticAnalyzer<'a> {
         let (schema, table_name) = match parts.len() {
             1 => (None, parts[0].to_string()),
             2 => (Some(parts[0].to_string()), parts[1].to_string()),
-            3 => (Some(parts[1].to_string()), parts[2].to_string()), // catalog.schema.table
+            // database.schema.table, or server.database.schema.table
+            3 | 4 => (
+                Some(tokenizer::join_qualifiers(&parts[..parts.len() - 1])),
+                parts[parts.len() - 1].to_string(),
+            ),
             _ => return,
         };
 
@@ -379,6 +404,12 @@ impl<'a> SemanticAnalyzer<'a> {
         if row < lines.len() {
             let before = &lines[row][..col.min(lines[row].len())];
 
+            if self.metadata.has_catalogs()
+                && let Some(ctx) = self.detect_catalog_context(lines, row, col, before)
+            {
+                return ctx;
+            }
+
             // Two-level dot chain: `schema.package.<cursor>`. We trust the
             // syntax even if metadata doesn't know about either qualifier
             // yet — the completion engine will surface what it can find,
@@ -418,6 +449,87 @@ impl<'a> SemanticAnalyzer<'a> {
         tokenizer::find_keyword_context(lines, row, col)
     }
 
+    /// Context of a dotted name where statements can name other databases:
+    /// `database.`, `database.schema.`, and the bracketed forms of both and
+    /// of `schema.` and `alias.`.
+    fn detect_catalog_context(
+        &self,
+        lines: &[String],
+        row: usize,
+        col: usize,
+        before: &str,
+    ) -> Option<CursorContext> {
+        let schema_dot = |schema_name: String| CursorContext::SchemaDot {
+            schema_name,
+            in_table_ref: matches!(
+                tokenizer::find_keyword_context(lines, row, col),
+                CursorContext::TableRef | CursorContext::AfterTableRef
+            ),
+        };
+        let chain = tokenizer::qualifier_chain(before);
+        match chain.as_slice() {
+            [name] if self.metadata.is_known_schema(name) => Some(schema_dot(name.clone())),
+            [name] => Some(match self.metadata.catalog(name) {
+                Some(catalog) => CursorContext::CatalogDot {
+                    catalog: catalog.to_string(),
+                },
+                None => CursorContext::ColumnDot {
+                    table_ref: name.clone(),
+                },
+            }),
+            [catalog, schema] => {
+                let catalog = self.metadata.catalog(catalog)?;
+                Some(schema_dot(tokenizer::join_qualifiers(&[catalog, schema])))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a bare schema name may exist although the explorer does not
+    /// list it: the current database is still loading, or it is one of the
+    /// system schemas.
+    fn is_unloaded_or_system_schema(&self, schema: &str) -> bool {
+        if !self.metadata.has_catalogs() || schema.contains('.') {
+            return false;
+        }
+        matches!(
+            schema.to_lowercase().as_str(),
+            "sys" | "information_schema" | "guest"
+        ) || self
+            .metadata
+            .current_catalog()
+            .is_some_and(|db| !self.metadata.is_catalog_loaded(db))
+    }
+
+    /// Whether a name's qualifiers, or the kind of name it is, put it out of
+    /// reach of the index, so nothing can be said about it.
+    fn is_unverifiable(&self, schema: Option<&str>, name: &str) -> bool {
+        if !self.metadata.has_catalogs() {
+            return false;
+        }
+        match schema {
+            // Temporary tables and table variables.
+            None if name.starts_with('#') || name.starts_with('@') => true,
+            None => self
+                .metadata
+                .current_schema()
+                .is_some_and(|schema| !self.metadata.has_objects_loaded(schema)),
+            Some(schema) => match schema.split('.').collect::<Vec<_>>().as_slice() {
+                [schema] => self.is_unloaded_or_system_schema(schema),
+                [db, schema] => {
+                    self.metadata.catalog(db).is_some()
+                        && (!self.metadata.is_catalog_loaded(db)
+                            || matches!(
+                                schema.to_lowercase().as_str(),
+                                "sys" | "information_schema" | "guest"
+                            ))
+                }
+                // A linked server, or a database whose name has a dot.
+                _ => true,
+            },
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Metadata resolution
     // -----------------------------------------------------------------------
@@ -429,6 +541,13 @@ impl<'a> SemanticAnalyzer<'a> {
         let cte_set: Vec<String> = ctx.cte_names.clone();
 
         for tref in &mut ctx.table_refs {
+            let name = &tref.reference.qualified_name.name;
+            if self.is_unverifiable(tref.resolved_schema.as_deref(), name)
+                && (tref.resolved_schema.is_some()
+                    || self.metadata.resolve_schema_for(name).is_none())
+            {
+                continue;
+            }
             if tref.resolved_schema.is_none() {
                 // Unqualified: try current schema first, then any schema
                 let norm_name = self
@@ -470,7 +589,15 @@ impl<'a> SemanticAnalyzer<'a> {
                     tref.exists = Some(false);
                     ctx.resolution_errors.push(ResolutionError {
                         location: tref.reference.location,
-                        message: format!("Unknown schema '{schema}'"),
+                        message: match schema.split_once('.') {
+                            Some((db, _))
+                                if self.metadata.has_catalogs()
+                                    && self.metadata.catalog(db).is_none() =>
+                            {
+                                format!("Unknown database '{db}'")
+                            }
+                            _ => format!("Unknown schema '{schema}'"),
+                        },
                         kind: ResolutionErrorKind::UnknownSchema,
                     });
                     continue;

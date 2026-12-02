@@ -44,6 +44,8 @@ pub enum CursorContext {
         /// True when the schema dot is inside a FROM/JOIN clause.
         in_table_ref: bool,
     },
+    /// After "database." — schemas of that database (SQL Server).
+    CatalogDot { catalog: String },
     /// After "schema.package." or "package." — members (procedures /
     /// functions) of that package. Used so that something like
     /// `TABLE(schema1.emp_pkg.<cursor>` can suggest the package's

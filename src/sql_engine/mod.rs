@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod models;
 pub mod quoting;
 pub mod tokenizer;
+pub mod use_database;
 
 use thiserror::Error;
 

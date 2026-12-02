@@ -438,7 +438,8 @@ impl App {
             && let TabKind::Script {
                 ref mut name,
                 ref mut file_path,
-                ..
+                ref conn_name,
+                ref schema,
             } = tab.kind
         {
             // Derive the save path: use file_path (which includes collection prefix)
@@ -459,6 +460,11 @@ impl App {
                             *name = new.to_string();
                         }
                         *file_path = Some(format!("{save_path}.sql"));
+                        // Whatever was chosen before the script had a path.
+                        if let Some(conn_name) = conn_name {
+                            save_script_connection(&save_path, conn_name);
+                        }
+                        save_script_schema(&save_path, schema.as_deref());
                         if let Some(editor) = tab.editor.as_mut() {
                             editor.modified = false;
                         }
@@ -480,28 +486,56 @@ impl App {
 
 /// Load the saved connection name for a script
 pub(super) fn load_script_connection(script_name: &str) -> Option<String> {
-    let dir = crate::core::storage::ConnectionStore::new().ok()?;
-    let path = dir.dir_path().join("script_connections.json");
-    let data = std::fs::read_to_string(&path).ok()?;
-    let map: std::collections::HashMap<String, String> = serde_json::from_str(&data).ok()?;
-    map.get(script_name).cloned()
+    load_script_map(SCRIPT_CONNECTIONS)?.remove(script_name)
 }
 
 /// Save the connection name for a script
 pub(super) fn save_script_connection(script_name: &str, conn_name: &str) {
-    let dir = match crate::core::storage::ConnectionStore::new() {
-        Ok(d) => d,
-        Err(_) => return,
+    save_script_entry(SCRIPT_CONNECTIONS, script_name, Some(conn_name));
+}
+
+/// The schema a script was last pointed at
+pub(super) fn load_script_schema(script_name: &str) -> Option<String> {
+    load_script_map(SCRIPT_SCHEMAS)?.remove(script_name)
+}
+
+/// Remember the schema a script runs against, or forget it.
+pub(super) fn save_script_schema(script_name: &str, schema: Option<&str>) {
+    save_script_entry(SCRIPT_SCHEMAS, script_name, schema);
+}
+
+const SCRIPT_CONNECTIONS: &str = "script_connections.json";
+const SCRIPT_SCHEMAS: &str = "script_schemas.json";
+
+type ScriptMap = std::collections::HashMap<String, String>;
+
+fn script_map_path(file: &str) -> Option<std::path::PathBuf> {
+    // Tests drive the app without touching the user's own settings.
+    if cfg!(test) {
+        return None;
+    }
+    let store = crate::core::storage::ConnectionStore::new().ok()?;
+    Some(store.dir_path().join(file))
+}
+
+fn load_script_map(file: &str) -> Option<ScriptMap> {
+    let data = std::fs::read_to_string(script_map_path(file)?).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+fn save_script_entry(file: &str, script_name: &str, value: Option<&str>) {
+    let Some(path) = script_map_path(file) else {
+        return;
     };
-    let path = dir.dir_path().join("script_connections.json");
-
-    let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|data| serde_json::from_str(&data).ok())
-        .unwrap_or_default();
-
-    map.insert(script_name.to_string(), conn_name.to_string());
-
+    let mut map = load_script_map(file).unwrap_or_default();
+    let before = map.get(script_name).cloned();
+    if before.as_deref() == value {
+        return;
+    }
+    match value {
+        Some(value) => map.insert(script_name.to_string(), value.to_string()),
+        None => map.remove(script_name),
+    };
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = std::fs::write(&path, json);
     }

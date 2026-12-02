@@ -172,6 +172,11 @@ impl App {
                     self.spawn_load_catalog_schemas(&conn_name, &catalog);
                 }
             }
+            Action::LoadCompletionCatalog { catalog } => {
+                if let Some((conn_name, _)) = self.completion_adapter() {
+                    self.load_catalog_if_needed(&conn_name, &catalog);
+                }
+            }
             Action::OpenScriptSchemaPicker => {
                 self.open_script_schema_picker();
             }
@@ -188,8 +193,17 @@ impl App {
             }
             Action::CacheColumns { schema, table } => {
                 let schema = self.canonical_schema(&schema);
-                let key = format!("{}.{}", schema.to_uppercase(), table.to_uppercase());
-                if !self.state.engine.column_cache.contains_key(&key) {
+                // Asked of the connection's own index: another connection may
+                // have a table of the same name.
+                let cached = self.completion_adapter().is_none_or(|(conn, _)| {
+                    self.state
+                        .engine
+                        .metadata_indexes
+                        .get(&conn)
+                        .is_some_and(|idx| idx.has_columns_cached(&schema, &table))
+                });
+                if !cached {
+                    let key = format!("{}.{}", schema.to_uppercase(), table.to_uppercase());
                     self.spawn_cache_columns(&schema, &table, key);
                 }
             }

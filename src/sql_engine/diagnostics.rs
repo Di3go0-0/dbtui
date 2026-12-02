@@ -10,6 +10,7 @@
 
 use sqlparser::parser::Parser;
 
+use crate::core::models::DatabaseType;
 use crate::sql_engine::analyzer::SemanticAnalyzer;
 use crate::sql_engine::context::ResolutionErrorKind;
 use crate::sql_engine::dialect::SqlDialect;
@@ -214,6 +215,8 @@ impl<'a> DiagnosticProvider<'a> {
                     if !block.trim().is_empty()
                         && !is_unsupported_plsql_ddl(&block)
                         && !has_unsupported_oracle_syntax(&block)
+                        && !(self.metadata.db_type() == Some(DatabaseType::SqlServer)
+                            && has_unsupported_tsql(&block))
                         && let Err(e) = Parser::parse_sql(dialect.as_ref(), &block)
                     {
                         let msg = e.to_string();
@@ -659,6 +662,72 @@ fn has_unsupported_oracle_syntax(block: &str) -> bool {
     upper.contains("CONNECT BY") || upper.contains("START WITH")
 }
 
+/// T-SQL that sqlparser does not parse, for which a syntax error says nothing
+/// about the statement: scripts split by `GO`, statements that are not
+/// separated by `;`, procedural code, and clauses of SQL Server's own.
+fn has_unsupported_tsql(block: &str) -> bool {
+    const STARTERS: &[&str] = &[
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "WITH",
+        "EXEC",
+        "EXECUTE",
+        "USE",
+        "SET",
+        "DECLARE",
+        "IF",
+        "WHILE",
+        "BEGIN",
+        "PRINT",
+        "GO",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "TRUNCATE",
+        "RETURN",
+        "THROW",
+        "RAISERROR",
+    ];
+    const OWN: &[&str] = &[
+        "USE", "SET", "DECLARE", "IF", "WHILE", "BEGIN", "PRINT", "GO", "EXEC", "EXECUTE", "MERGE",
+        "APPLY", "OUTPUT", "PIVOT", "UNPIVOT", "OPTION", "ALTER", "CREATE", "DBCC", "XML", "JSON",
+        "OPENJSON", "AT", "PERCENT", "TIES", "WITHIN",
+    ];
+    let lines: Vec<&str> = block.lines().collect();
+    let tokens = tokenizer::tokenize_sql(&lines);
+    let words: Vec<String> = tokens
+        .iter()
+        .filter(|t| t.kind == tokenizer::TokenKind::Word)
+        .map(|t| t.text.to_uppercase())
+        .collect();
+    // `UPDATE t SET` is plain SQL; a block that opens with UPDATE has no
+    // other reason to say SET.
+    let opens_update = words.first().is_some_and(|w| w == "UPDATE");
+    if words
+        .iter()
+        .any(|w| OWN.contains(&w.as_str()) && !(w == "SET" && opens_update))
+    {
+        return true;
+    }
+    // `database..table`.
+    if tokens
+        .windows(2)
+        .any(|w| w.iter().all(|t| t.kind == tokenizer::TokenKind::Dot))
+    {
+        return true;
+    }
+    // Several statements, one per line start, with nothing between them.
+    let statements = lines
+        .iter()
+        .filter_map(|l| l.split(|c: char| !c.is_alphanumeric()).next())
+        .filter(|w| matches!(w.to_uppercase().as_str(), s if STARTERS.contains(&s)))
+        .count();
+    statements > 1
+}
+
 fn is_unsupported_plsql_ddl(block: &str) -> bool {
     let trimmed = block.trim_start().to_ascii_uppercase();
     // Strip leading line comments / whitespace so the prefix check is robust.
@@ -694,10 +763,7 @@ fn is_unsupported_plsql_ddl(block: &str) -> bool {
         }
     }
     // DECLARE / BEGIN-only blocks (anonymous PL/SQL) — sqlparser refuses these.
-    if s.starts_with("DECLARE") || s.starts_with("BEGIN") {
-        return true;
-    }
-    false
+    s.starts_with("DECLARE") || s.starts_with("BEGIN")
 }
 
 /// Parse line/column from sqlparser error messages.
@@ -799,6 +865,68 @@ END;"#;
         assert!(!is_unsupported_plsql_ddl(
             "CREATE OR REPLACE VIEW v AS SELECT 1 FROM dual"
         ));
+    }
+
+    fn sql_server_errors(sql: &str) -> Vec<String> {
+        let mut idx = MetadataIndex::new();
+        idx.set_db_type(DatabaseType::SqlServer);
+        idx.set_catalogs(["Sales", "Audit", "Cold"]);
+        for schema in ["Sales.dbo", "Sales.crm", "Audit.dbo"] {
+            idx.add_schema(schema);
+        }
+        idx.add_object("Sales.dbo", "Orders", ObjectKind::Table);
+        idx.add_object("Sales.crm", "Clients", ObjectKind::Table);
+        idx.add_object("Audit.dbo", "Log", ObjectKind::Table);
+        idx.set_current_schema("Sales.dbo");
+        let lines: Vec<String> = sql.lines().map(str::to_string).collect();
+        let dialect = crate::sql_engine::dialect::SqlServerDialect;
+        DiagnosticProvider::new(&dialect, &idx)
+            .check_local(&lines)
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .map(|d| d.message)
+            .collect()
+    }
+
+    #[test]
+    fn t_sql_that_runs_is_not_flagged() {
+        for sql in [
+            "SELECT o.id FROM Orders o",
+            "SELECT o.id FROM dbo.Orders o JOIN crm.Clients c ON c.id = o.id",
+            "SELECT l.id FROM Audit.dbo.Log l",
+            "SELECT l.id FROM [Audit].[dbo].[Log] l",
+            "SELECT l.id FROM Audit..Log l",
+            "SELECT x.id FROM Cold.any.Thing x",
+            "SELECT x.id FROM LinkedSrv.Db.dbo.Thing x",
+            "SELECT t.name FROM sys.tables t",
+            "SELECT t.name FROM Audit.sys.tables t",
+            "SELECT t.id FROM #temp t",
+            "SELECT t.id FROM @rows t",
+            "USE Audit\nGO\nSELECT * FROM sys.tables\nGO",
+            "DECLARE @x int = 1\nSELECT * FROM Orders WHERE id = @x",
+            "INSERT INTO Orders (id) OUTPUT inserted.id VALUES (1)",
+            "SELECT o.id, a.n FROM Orders o CROSS APPLY (SELECT 1 AS n) a",
+            "SELECT TOP 10 * FROM Orders WITH (NOLOCK)",
+        ] {
+            assert_eq!(sql_server_errors(sql), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn t_sql_names_are_checked_in_their_database() {
+        for (sql, expected) in [
+            ("SELECT id FROM Log", "Unknown table/view 'Log'"),
+            ("SELECT id FROM Nope.dbo.Log", "Unknown database 'Nope'"),
+            ("SELECT id FROM Audit.dbo.Orders", "Unknown table/view"),
+            ("SELECT id FROM nope.Orders", "Unknown schema 'nope'"),
+            ("SELEC id FROM Orders", "sql parser error"),
+        ] {
+            let errors = sql_server_errors(sql);
+            assert!(
+                errors.iter().any(|e| e.starts_with(expected)),
+                "{sql}: {errors:?}"
+            );
+        }
     }
 
     fn test_index() -> MetadataIndex {

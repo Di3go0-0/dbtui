@@ -219,14 +219,22 @@ fn render_tree_items(frame: &mut Frame, state: &mut AppState, theme: &Theme, are
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
-                TreeNode::Schema { expanded, name, .. } => {
+                TreeNode::Schema {
+                    expanded,
+                    name,
+                    catalog,
+                } => {
                     let icon = if *expanded { "▼ " } else { "▶ " };
+                    let qualified = match catalog {
+                        Some(db) => format!("{db}.{name}"),
+                        None => name.clone(),
+                    };
                     let is_own_schema = state
                         .engine
                         .metadata_indexes
                         .get(*conn_name)
-                        .and_then(|idx| idx.current_schema())
-                        .is_some_and(|cs| cs.eq_ignore_ascii_case(name));
+                        .and_then(|idx| idx.default_schema())
+                        .is_some_and(|cs| cs.eq_ignore_ascii_case(&qualified));
                     let name_fg = if is_selected {
                         theme.tree_selected_fg
                     } else {
@@ -340,7 +348,7 @@ fn render_tree_items(frame: &mut Frame, state: &mut AppState, theme: &Theme, are
                         .engine
                         .metadata_indexes
                         .get(*conn_name)
-                        .and_then(|idx| idx.current_schema())
+                        .and_then(|idx| idx.default_schema())
                         .is_some_and(|cs| cs.eq_ignore_ascii_case(schema));
                     // Only a restricted object gets a mark, drawn with
                     // geometric glyphs every monospace font has: the lock

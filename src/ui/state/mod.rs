@@ -150,7 +150,6 @@ pub struct EngineState {
     /// debounce so we don't re-parse on every keystroke.
     pub last_diagnostic_run: Option<std::time::Instant>,
     /// Column metadata cache for CMP (key: "SCHEMA.TABLE" uppercase)
-    pub column_cache: HashMap<String, Vec<Column>>,
     /// SQL engine metadata indexes, keyed by connection name
     pub metadata_indexes: HashMap<String, crate::sql_engine::metadata::MetadataIndex>,
     /// Diagnostic hover popup: (row, message) shown with K key
@@ -189,7 +188,6 @@ impl EngineState {
             completion: None,
             diagnostics: vec![],
             last_diagnostic_run: None,
-            column_cache: HashMap::new(),
             metadata_indexes: HashMap::new(),
             diagnostic_hover: None,
             diagnostic_list_visible: false,

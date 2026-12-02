@@ -12,7 +12,7 @@
 
 use futures_util::TryStreamExt;
 use sqlx::mysql::{MySqlConnection, MySqlPool};
-use sqlx::{Column as _, Either, Executor, Row, Statement};
+use sqlx::{AssertSqlSafe, Column as _, Either, Executor, Row, SqlSafeStr as _, Statement};
 
 use crate::core::error::DbResult;
 use crate::core::models::DatabaseType;
@@ -66,7 +66,7 @@ async fn run_statement(
 ) -> Result<Completion, sqlx::Error> {
     let mut affected = 0u64;
     {
-        let mut stream = (&mut *conn).fetch_many(sql);
+        let mut stream = (&mut *conn).fetch_many(AssertSqlSafe(sql.to_string()));
         // A stored procedure can return several result sets. Only the first
         // is shown; the rest are still read so the connection stays in sync.
         let mut first_set_closed = false;
@@ -112,7 +112,10 @@ async fn empty_result_columns(conn: &mut MySqlConnection, sql: &str) -> Option<V
     if !is_row_producing(DatabaseType::MySQL, sql) {
         return None;
     }
-    let statement = (&mut *conn).prepare(sql).await.ok()?;
+    let statement = (&mut *conn)
+        .prepare(AssertSqlSafe(sql.to_string()).into_sql_str())
+        .await
+        .ok()?;
     let columns = column_names(statement.columns());
     (!columns.is_empty()).then_some(columns)
 }

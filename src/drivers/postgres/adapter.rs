@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use sqlx::Row;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Row};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::core::DatabaseAdapter;
@@ -544,7 +544,9 @@ impl DatabaseAdapter for PostgresAdapter {
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
         let prepare_sql = format!("PREPARE _dbtui_check AS {sql}");
-        let result = sqlx::query(&prepare_sql).execute(&mut *tx).await;
+        let result = sqlx::query(AssertSqlSafe(prepare_sql))
+            .execute(&mut *tx)
+            .await;
 
         match result {
             Ok(_) => {

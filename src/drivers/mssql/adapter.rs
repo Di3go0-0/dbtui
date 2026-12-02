@@ -5,20 +5,22 @@
 //! views rather than `INFORMATION_SCHEMA`, which is a lossy ANSI shim on SQL
 //! Server (no filtered indexes, no computed-column flags, no sequences).
 //!
-//! In SQL Server a connection targets one *database*, and schemas live inside
-//! it. That maps onto the `Schema` model the same way PostgreSQL does: the
-//! connection picks the database, `get_schemas()` lists the schemas within it.
+//! A connection reaches every database of its server. Metadata of another
+//! database is read through three-part names (`[db].sys.tables`); user
+//! statements that target one run on that database's own pool, because
+//! unqualified names, `CREATE PROCEDURE` and the like only work from inside.
 
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tiberius::{AuthMethod, Config, Row, ToSql};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::core::DatabaseAdapter;
 use crate::core::adapter::QueryBatch;
 use crate::core::error::{DbError, DbResult};
 use crate::core::models::*;
-use crate::drivers::mssql::ddl::{bracket, build_table_ddl};
+use crate::drivers::mssql::ddl::{bracket, build_table_ddl, create_or_alter};
 use crate::drivers::mssql::exec;
 use crate::drivers::mssql::pool::MssqlPool;
 use crate::drivers::sink::{RowSink, empty_result};
@@ -30,7 +32,13 @@ const SYSTEM_SCHEMAS: &str = "'sys','INFORMATION_SCHEMA','guest','db_owner',\
      'db_datareader','db_datawriter','db_denydatareader','db_denydatawriter'";
 
 pub struct MssqlAdapter {
+    /// The connection's own database.
     pool: Arc<MssqlPool>,
+    /// How `pool` was opened; other databases are opened the same way.
+    config: Config,
+    /// Pools of the other databases, opened the first time a statement
+    /// targets one.
+    pools: Mutex<HashMap<String, Arc<MssqlPool>>>,
 }
 
 impl MssqlAdapter {
@@ -55,8 +63,33 @@ impl MssqlAdapter {
         // transport is still encrypted; only the certificate is unverified.
         config.trust_cert();
 
+        let pool = MssqlPool::connect(config.clone()).await?;
+        Ok(Self {
+            pool,
+            config,
+            pools: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The pool a statement aimed at `schema` runs on: `database.schema` goes
+    /// to that database's pool, a bare name to the connection's own.
+    async fn pool_for(&self, schema: Option<&str>) -> DbResult<Arc<MssqlPool>> {
+        let catalog = match schema.map(split_qualified) {
+            Some((Some(catalog), _)) if !catalog.eq_ignore_ascii_case(&self.pool.database) => {
+                catalog
+            }
+            _ => return Ok(Arc::clone(&self.pool)),
+        };
+        if let Some(pool) = self.pools.lock().await.get(catalog) {
+            return Ok(Arc::clone(pool));
+        }
+        // Opened without holding the lock, so a slow login does not stall
+        // statements aimed at databases that are already open.
+        let mut config = self.config.clone();
+        config.database(catalog);
         let pool = MssqlPool::connect(config).await?;
-        Ok(Self { pool })
+        let mut pools = self.pools.lock().await;
+        Ok(Arc::clone(pools.entry(catalog.to_string()).or_insert(pool)))
     }
 
     /// Run a parameterized catalog query and collect its first result set.
@@ -185,6 +218,10 @@ impl DatabaseAdapter for MssqlAdapter {
 
     fn db_type(&self) -> DatabaseType {
         DatabaseType::SqlServer
+    }
+
+    fn current_database(&self) -> Option<String> {
+        Some(self.pool.database.clone()).filter(|d| !d.is_empty())
     }
 
     async fn get_catalogs(&self) -> DbResult<Vec<Catalog>> {
@@ -413,7 +450,10 @@ impl DatabaseAdapter for MssqlAdapter {
             )
             .await?;
         // Encrypted modules (WITH ENCRYPTION) have a NULL definition.
-        Ok(rows.first().map(|r| text(r, 0)).unwrap_or_default())
+        Ok(rows
+            .first()
+            .map(|r| create_or_alter(&text(r, 0)))
+            .unwrap_or_default())
     }
 
     async fn get_table_ddl(&self, schema: &str, table: &str) -> DbResult<String> {
@@ -437,6 +477,33 @@ impl DatabaseAdapter for MssqlAdapter {
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
         exec::run(&self.pool, query, RowSink::Stream(&tx)).await
+    }
+
+    async fn execute_streaming_in_schema(
+        &self,
+        query: &str,
+        schema: Option<&str>,
+        tx: mpsc::Sender<DbResult<QueryBatch>>,
+    ) -> DbResult<()> {
+        let pool = self.pool_for(schema).await?;
+        exec::run(&pool, query, RowSink::Stream(&tx)).await
+    }
+
+    async fn execute_for_schema(&self, query: &str, schema: &str) -> DbResult<QueryResult> {
+        let pool = self.pool_for(Some(schema)).await?;
+        let mut result = empty_result();
+        exec::run(&pool, query, RowSink::Collect(&mut result)).await?;
+        Ok(result)
+    }
+
+    async fn execute_streaming_for_schema(
+        &self,
+        query: &str,
+        schema: &str,
+        tx: mpsc::Sender<DbResult<QueryBatch>>,
+    ) -> DbResult<()> {
+        let pool = self.pool_for(Some(schema)).await?;
+        exec::run(&pool, query, RowSink::Stream(&tx)).await
     }
 }
 

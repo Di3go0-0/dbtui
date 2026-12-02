@@ -115,21 +115,49 @@ pub enum PickerItem {
 /// Per-script schema picker.
 ///
 /// The first entry always clears the override so the script falls back to the
-/// connection's current schema; the rest are the schemas of the script's
-/// connection, as already loaded into the metadata index.
+/// connection's current schema; the rest are the databases and schemas of the
+/// script's connection.
 pub struct ScriptSchemaPicker {
-    pub schemas: Vec<String>,
+    pub entries: Vec<SchemaPickerEntry>,
     pub cursor: usize,
+    /// The entries are databases (SQL Server), not schemas.
+    pub picks_databases: bool,
+}
+
+/// One database or schema a script can run against.
+pub struct SchemaPickerEntry {
+    pub label: String,
+    /// What the script is pointed at: a schema, or `database.schema`.
+    pub schema: String,
+    /// A schema listed under its database.
+    pub indented: bool,
 }
 
 impl ScriptSchemaPicker {
-    pub fn new(schemas: Vec<String>) -> Self {
-        Self { schemas, cursor: 0 }
+    pub fn new(entries: Vec<SchemaPickerEntry>, picks_databases: bool) -> Self {
+        Self {
+            entries,
+            cursor: 0,
+            picks_databases,
+        }
+    }
+
+    /// Put the cursor on `schema`: on the schema itself when it is listed,
+    /// otherwise on its database.
+    pub fn select(&mut self, schema: &str) {
+        let matching = |indented| {
+            self.entries
+                .iter()
+                .position(|e| e.schema == schema && e.indented == indented)
+        };
+        if let Some(pos) = matching(true).or_else(|| matching(false)) {
+            self.cursor = pos + 1;
+        }
     }
 
     /// Total rows, including the leading "follow connection" entry.
     pub fn visible_count(&self) -> usize {
-        self.schemas.len() + 1
+        self.entries.len() + 1
     }
 
     /// The schema at `cursor`, or `None` for the "follow connection" row.
@@ -137,7 +165,7 @@ impl ScriptSchemaPicker {
         if self.cursor == 0 {
             return None;
         }
-        self.schemas.get(self.cursor - 1).map(|s| s.as_str())
+        self.entries.get(self.cursor - 1).map(|e| e.schema.as_str())
     }
 }
 

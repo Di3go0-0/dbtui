@@ -143,7 +143,7 @@ Every action grouped by context. Defaults are shown next to the action name. Ove
 | `move_tab_to_other_group`         | `m`     | Move the active tab to the other group               |
 | `open_theme_picker`               | `t`     | Open the theme picker                                |
 | `open_script_connection_picker`   | `c`     | Pick which connection a script tab runs against      |
-| `open_script_schema_picker`       | `C`     | Pick which database or schema a script tab runs against |
+| `open_script_schema_picker`       | `C`     | Pick the connection, database and schema a script runs in |
 | `toggle_diagnostic_list`          | `x`     | Toggle the bottom diagnostic list panel              |
 | `execute_query`                   | `Enter` | Execute the query block under the cursor             |
 | `execute_query_new_tab`           | `/`     | Execute the query and put results in a new tab       |
@@ -319,5 +319,8 @@ The global `toggle_oil_navigator` key (default `-`) also closes oil while it's o
 | `confirm`   | `Enter`      | Confirm the selected option                |
 | `nav_down`  | `j`, `Down`  | Move selection down inside the modal       |
 | `nav_up`    | `k`, `Up`    | Move selection up inside the modal         |
+| `nav_left`  | `h`, `Left`  | Previous column of the script target picker |
+| `nav_right` | `l`, `Right` | Next column of the script target picker, loading it |
+| `filter`    | `/`          | Filter the focused column of the script target picker |
 
 > Text-entry overlays (rename, create, form fields) accept arbitrary character input and are not configurable through the schema.

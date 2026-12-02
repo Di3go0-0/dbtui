@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.6.2 — 2026-12-01
+
+One picker for where a script runs. `<Space>C` shows connections, databases and
+schemas side by side, and how deep the choice goes decides how much of a name
+has to be written.
+
+### Added
+- **Connections, databases and schemas side by side** — `<Space>C` in a script
+  opens one column per level the engine has: databases for MySQL, schemas for
+  Oracle, both for SQL Server and PostgreSQL. `h`/`l` change column, `/` filters
+  it, moving right connects and loads what is missing, and `Enter` aims the
+  script at what is highlighted.
+- **Names as short as the choice allows** — completion writes
+  `database.schema.table` from a connection, `schema.table` from a database and
+  just the table from a schema.
+- **A schema on SQL Server** — a script aimed at a schema names its objects
+  without it: queries, DML, `EXEC` and what `CREATE` makes resolve there first.
+- **A database per script on MySQL** — the choice was shown but not used.
+- The top bar says whether a script is aimed at a connection, a database or a
+  schema, and which.
+- `nav_left`, `nav_right` and `filter` in the `[overlay]` keybinding context.
+
+### Changed
+- `<Space>c` only picks the connection; going to another one starts at its
+  connection level.
+- A script aimed at a connection completes full names, where 0.6.1 completed
+  tables of the connection's own schema by their bare name. Bare names still
+  run as before.
+
+### Fixed
+- **Saved connections had no dialect** — connecting one from the explorer never
+  recorded its engine, so completion used Oracle's rules, diagnostics did not
+  run, and 0.6.1's database picker treated SQL Server as PostgreSQL.
+- **`USE` on MySQL leaked** into whatever ran next on the same connection; the
+  script that ran it now stays there, and nothing else moves.
+
+
 ## v0.6.1 — 2026-11-30
 
 SQL Server scripts run against the database they are told to. One connection

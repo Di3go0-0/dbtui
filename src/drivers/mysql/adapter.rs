@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 use sqlx::{AssertSqlSafe, Row};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::core::DatabaseAdapter;
 use crate::core::adapter::QueryBatch;
@@ -11,8 +13,16 @@ use crate::drivers::mysql::exec;
 use crate::drivers::sink::{RowSink, empty_result};
 
 pub struct MysqlAdapter {
+    /// The connection's own pool, in its configured database if it has one.
     pool: MySqlPool,
+    /// How `pool` was opened; other databases are opened the same way.
+    options: MySqlConnectOptions,
+    /// Pools whose sessions sit in a database a script is aimed at.
+    pools: Mutex<HashMap<String, MySqlPool>>,
 }
+
+/// Connections kept per extra database.
+const EXTRA_POOL_SIZE: u32 = 4;
 
 impl MysqlAdapter {
     /// Connect from a saved connection.
@@ -21,16 +31,39 @@ impl MysqlAdapter {
     /// URL, so credentials and database names containing `/ @ : # ? %` reach
     /// the server exactly as typed.
     pub async fn connect_with_config(config: &ConnectionConfig) -> DbResult<Self> {
-        let pool = MySqlPool::connect_with(connect_options(config))
+        let options = connect_options(config);
+        let pool = MySqlPool::connect_with(options.clone())
             .await
-            .map_err(|e| {
-                DbError::ConnectionFailed(friendly_connect_error(
-                    DatabaseType::MySQL,
-                    &e.to_string(),
-                ))
-            })?;
-        Ok(Self { pool })
+            .map_err(connect_error)?;
+        Ok(Self {
+            pool,
+            options,
+            pools: Mutex::new(HashMap::new()),
+        })
     }
+
+    /// The pool whose sessions sit in `database`. A pool of its own, rather
+    /// than a `USE` on a shared connection, so one script's database is never
+    /// where another script's statement runs.
+    async fn pool_in(&self, database: &str) -> DbResult<MySqlPool> {
+        if let Some(pool) = self.pools.lock().await.get(database) {
+            return Ok(pool.clone());
+        }
+        let pool = MySqlPoolOptions::new()
+            .max_connections(EXTRA_POOL_SIZE)
+            .connect_with(self.options.clone().database(database))
+            .await
+            .map_err(connect_error)?;
+        let mut pools = self.pools.lock().await;
+        Ok(pools.entry(database.to_string()).or_insert(pool).clone())
+    }
+}
+
+fn connect_error(err: sqlx::Error) -> DbError {
+    DbError::ConnectionFailed(friendly_connect_error(
+        DatabaseType::MySQL,
+        &err.to_string(),
+    ))
 }
 
 /// Build driver options from a saved connection.
@@ -329,6 +362,19 @@ impl DatabaseAdapter for MysqlAdapter {
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
         exec::run(&self.pool, query, RowSink::Stream(&tx)).await
+    }
+
+    async fn execute_streaming_at(
+        &self,
+        query: &str,
+        target: &QueryTarget,
+        tx: mpsc::Sender<DbResult<QueryBatch>>,
+    ) -> DbResult<()> {
+        let pool = match target.schema.as_deref().filter(|s| !s.is_empty()) {
+            Some(database) => self.pool_in(database).await?,
+            None => self.pool.clone(),
+        };
+        exec::run(&pool, query, RowSink::Stream(&tx)).await
     }
 
     async fn get_foreign_keys(&self, schema: &str, table: &str) -> DbResult<Vec<ForeignKeyInfo>> {

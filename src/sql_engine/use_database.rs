@@ -1,4 +1,4 @@
-//! The database a T-SQL script leaves its session in.
+//! The database a script leaves its session in (SQL Server, MySQL).
 
 use crate::core::adapter::{leading_keyword, skip_leading_noise};
 
@@ -24,15 +24,19 @@ fn use_target(batch: &str) -> Option<String> {
     let rest = batch
         .get(skip_leading_noise(batch) + "USE".len()..)?
         .trim_start();
-    if let Some(bracketed) = rest.strip_prefix('[') {
-        // `]]` is an escaped bracket.
+    let quoted = rest
+        .strip_prefix('[')
+        .map(|inner| (inner, ']'))
+        .or_else(|| rest.strip_prefix('`').map(|inner| (inner, '`')));
+    if let Some((inner, close)) = quoted {
+        // A doubled closing quote is an escaped one.
         let mut name = String::new();
-        let mut chars = bracketed.chars().peekable();
+        let mut chars = inner.chars().peekable();
         while let Some(c) = chars.next() {
-            if c != ']' {
+            if c != close {
                 name.push(c);
-            } else if chars.next_if_eq(&']').is_some() {
-                name.push(']');
+            } else if chars.next_if_eq(&close).is_some() {
+                name.push(close);
             } else {
                 return Some(name).filter(|n| !n.is_empty());
             }
@@ -54,6 +58,7 @@ mod tests {
     fn finds_the_database_a_script_ends_in() {
         for (sql, database) in [
             ("USE Sales", "Sales"),
+            ("USE `my-db`;", "my-db"),
             ("-- go there\nuse Sales;\nSELECT 1", "Sales"),
             ("USE [my ]] db]\nGO\nSELECT 1", "my ] db"),
             ("USE a\nGO\nSELECT 1\ngo\nUSE b;\nGO", "b"),

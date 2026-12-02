@@ -103,8 +103,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
         Some(Overlay::ScriptConnection) => {
             render_script_conn_picker(frame, state, theme, area);
         }
-        Some(Overlay::ScriptSchema) => {
-            render_script_schema_picker(frame, state, theme, area);
+        Some(Overlay::ScriptTarget) => {
+            crate::ui::widgets::target_picker::render(frame, state, theme, area);
         }
         Some(Overlay::ThemePicker) => {
             render_theme_picker(frame, state, theme, area);
@@ -425,13 +425,25 @@ fn render_topbar(frame: &mut Frame, state: &mut AppState, theme: &Theme, area: R
             .find(|c| c.name == cn)
             .map(|c| c.db_type.to_string())
             .unwrap_or_default();
-        let schema = state
-            .engine
-            .metadata_indexes
-            .get(&cn)
-            .and_then(|idx| idx.current_schema())
-            .unwrap_or("")
-            .to_string();
+        // A script says where it is aimed, level included; anywhere else it
+        // is the connection's own schema.
+        let script = state
+            .active_tab()
+            .filter(|t| state.focus != Focus::Sidebar && t.kind.conn_name() == Some(&cn))
+            .and_then(|t| t.kind.target());
+        let schema = match script {
+            Some(target) => {
+                let (level, name) = state.describe_target(&cn, target);
+                format!("{level} {name}").trim_end().to_string()
+            }
+            None => state
+                .engine
+                .metadata_indexes
+                .get(&cn)
+                .and_then(|idx| idx.default_schema())
+                .unwrap_or("")
+                .to_string(),
+        };
         let connected = state.sidebar.tree.iter().any(|n| {
             matches!(n, crate::ui::state::TreeNode::Connection { name, status, .. }
                 if name == &cn && *status == crate::ui::state::ConnStatus::Connected)

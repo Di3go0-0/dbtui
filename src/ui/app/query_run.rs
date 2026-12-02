@@ -105,12 +105,11 @@ impl App {
             tab.pending_query = Some((query.to_string(), start_line));
         }
 
-        // A per-script schema overrides the connection's current schema for
-        // this run only.
-        let schema = self
+        let target = self
             .state
             .find_tab(tab_id)
-            .and_then(|tab| tab.kind.schema_override().map(|s| s.to_string()));
+            .and_then(|tab| tab.kind.target().cloned())
+            .unwrap_or_default();
 
         let tx = self.msg_tx.clone();
         // Strip trailing semicolon for regular SQL statements — the drivers
@@ -136,7 +135,7 @@ impl App {
             let query_clone = query.clone();
             let stream_handle = tokio::spawn(async move {
                 adapter
-                    .execute_streaming_in_schema(&query_clone, schema.as_deref(), batch_tx)
+                    .execute_streaming_at(&query_clone, &target, batch_tx)
                     .await
             });
 
@@ -183,7 +182,7 @@ impl App {
             // task has ended, one way or another.
             match stream_handle.await {
                 Ok(Ok(())) => {
-                    if db_type == DatabaseType::SqlServer
+                    if matches!(db_type, DatabaseType::SqlServer | DatabaseType::MySQL)
                         && let Some(database) =
                             crate::sql_engine::use_database::used_database(&query)
                     {

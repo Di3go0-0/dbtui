@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use crate::core::models::{Column, PackageContent, QueryResult};
+use crate::core::models::{Column, PackageContent, QueryResult, QueryTarget};
 use crate::core::virtual_fs::SyncState;
 use vimltui::VimEditor;
 use vimltui::VimModeConfig;
@@ -151,9 +151,8 @@ pub enum TabKind {
         file_path: Option<String>,
         name: String,
         conn_name: Option<String>,
-        /// Schema this script runs against, overriding the connection's
-        /// current schema. `None` follows the connection.
-        schema: Option<String>,
+        /// Where in its connection the script runs.
+        target: QueryTarget,
     },
     Table {
         conn_name: String,
@@ -242,25 +241,24 @@ impl TabKind {
         )
     }
 
-    /// The script's per-tab schema override, if one is set.
-    pub fn schema_override(&self) -> Option<&str> {
+    /// Where a script is aimed. `None` for every other kind of tab.
+    pub fn target(&self) -> Option<&QueryTarget> {
         match self {
-            TabKind::Script { schema, .. } => schema.as_deref(),
+            TabKind::Script { target, .. } => Some(target),
             _ => None,
         }
     }
 
-    /// The schema unqualified names in this tab's editor resolve to, when it
-    /// is not the connection's: a script's override, or the schema a stored
-    /// object lives in.
-    pub fn context_schema(&self) -> Option<&str> {
+    /// The schema a stored object lives in, where the unqualified names of its
+    /// source resolve.
+    pub fn source_schema(&self) -> Option<&str> {
         match self {
             TabKind::Package { schema, .. }
             | TabKind::Function { schema, .. }
             | TabKind::Procedure { schema, .. }
             | TabKind::DbType { schema, .. }
             | TabKind::Trigger { schema, .. } => Some(schema),
-            _ => self.schema_override(),
+            _ => None,
         }
     }
 
@@ -519,7 +517,7 @@ impl WorkspaceTab {
         name: String,
         file_path: Option<String>,
         conn_name: Option<String>,
-        schema: Option<String>,
+        target: QueryTarget,
     ) -> Self {
         Self {
             id,
@@ -527,7 +525,7 @@ impl WorkspaceTab {
                 file_path,
                 name,
                 conn_name,
-                schema,
+                target,
             },
             active_sub_view: None,
             editor: Some(VimEditor::new_empty(VimModeConfig::default())),
@@ -645,13 +643,13 @@ impl WorkspaceTab {
                 file_path,
                 name,
                 conn_name,
-                schema,
+                target,
             } => Self::new_script(
                 new_id,
                 name.clone(),
                 file_path.clone(),
                 conn_name.clone(),
-                schema.clone(),
+                target.clone(),
             ),
             TabKind::Table {
                 conn_name,
@@ -707,7 +705,7 @@ impl WorkspaceTab {
                 file_path: None,
                 name: String::new(),
                 conn_name: None,
-                schema: None,
+                target: QueryTarget::default(),
             },
             active_sub_view: None,
             query_result: None,

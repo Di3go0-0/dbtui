@@ -104,14 +104,11 @@ pub fn render(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
         state.conn.name.as_deref().unwrap_or("no connection")
     };
 
-    // A script with its own schema shows it DBeaver-style, `schema@connection`,
+    // A script aimed inside its connection shows it DBeaver-style, `target@connection`,
     // so the target of the next Execute is visible without opening the picker.
-    let conn_label = match state
-        .active_tab()
-        .and_then(|tab| tab.kind.schema_override())
-    {
-        Some(schema) => format!("{schema}@{conn_name}"),
-        None => conn_name.to_string(),
+    let conn_label = match state.active_tab().and_then(|tab| tab.kind.target()) {
+        Some(target) if !target.is_connection() => format!("{target}@{conn_name}"),
+        _ => conn_name.to_string(),
     };
 
     let sep = Span::styled(" \u{2502} ", Style::default().fg(theme.separator));

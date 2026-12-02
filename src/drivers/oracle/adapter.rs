@@ -927,18 +927,19 @@ impl DatabaseAdapter for OracleAdapter {
         query: &str,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
-        self.execute_streaming_in_schema(query, None, tx).await
+        self.execute_streaming_at(query, &QueryTarget::default(), tx)
+            .await
     }
 
-    async fn execute_streaming_in_schema(
+    async fn execute_streaming_at(
         &self,
         query: &str,
-        schema: Option<&str>,
+        target: &QueryTarget,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
         let conn = Arc::clone(&self.conn);
         let query_owned = query.to_string();
-        let schema_owned = schema.map(str::to_string);
+        let schema_owned = target.schema.clone();
         task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
             exec::run(

@@ -26,6 +26,18 @@ pub enum ObjectKind {
     Event,
 }
 
+/// Where the edited script is aimed, which decides how much of a name it has
+/// to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamingLevel {
+    /// The connection: names are written in full.
+    Connection,
+    /// One of its databases: `schema.table`.
+    Database,
+    /// A schema: just the table.
+    Schema,
+}
+
 /// Entry for a single database object in the index.
 #[derive(Debug, Clone)]
 pub struct ObjectEntry {
@@ -98,6 +110,9 @@ pub struct MetadataIndex {
     /// connection's.
     script_schema: Option<String>,
 
+    /// Where the script being edited is aimed. `None` outside scripts.
+    naming_level: Option<NamingLevel>,
+
     /// Databases a statement can name from any other (SQL Server):
     /// UPPERCASE key → display name. Empty for engines that cannot.
     catalogs: HashMap<String, String>,
@@ -138,14 +153,20 @@ impl MetadataIndex {
         self.default_schema.as_deref()
     }
 
-    /// Point unqualified names at a script's schema, or back at the
-    /// connection's. Returns whether anything changed.
-    pub fn set_script_schema(&mut self, schema: Option<&str>) -> bool {
-        if self.script_schema.as_deref() == schema {
+    /// Follow the script being edited: where it is aimed, and the schema its
+    /// unqualified names resolve to when that is not the connection's.
+    /// Returns whether anything changed.
+    pub fn set_script_context(&mut self, level: Option<NamingLevel>, schema: Option<&str>) -> bool {
+        if self.naming_level == level && self.script_schema.as_deref() == schema {
             return false;
         }
+        self.naming_level = level;
         self.script_schema = schema.map(str::to_string);
         true
+    }
+
+    pub fn naming_level(&self) -> Option<NamingLevel> {
+        self.naming_level
     }
 
     /// Database part of the current schema, for connections whose schemas are
@@ -271,6 +292,7 @@ impl MetadataIndex {
         self.db_type = None;
         self.default_schema = None;
         self.script_schema = None;
+        self.naming_level = None;
         self.catalogs.clear();
     }
 
@@ -526,14 +548,15 @@ mod tests {
         assert_eq!(idx.resolve_schema_for("events"), None, "another database's");
         assert!(!idx.is_known_schema("log"));
 
-        assert!(idx.set_script_schema(Some("Audit.dbo")));
-        assert!(!idx.set_script_schema(Some("Audit.dbo")));
+        let level = Some(NamingLevel::Schema);
+        assert!(idx.set_script_context(level, Some("Audit.dbo")));
+        assert!(!idx.set_script_context(level, Some("Audit.dbo")));
         assert_eq!(idx.resolve_schema_for("orders"), Some("Audit.dbo"));
         assert_eq!(idx.resolve_schema_for("events"), Some("Audit.log"));
         assert_eq!(idx.canonical_schema("log"), Some("Audit.log"));
         assert_eq!(idx.default_schema(), Some("Sales.dbo"));
 
-        idx.set_script_schema(None);
+        idx.set_script_context(None, None);
         assert_eq!(idx.current_schema(), Some("Sales.dbo"));
         let mut schemas = idx.schemas_in_catalog("audit");
         schemas.sort();

@@ -514,17 +514,17 @@ impl DatabaseAdapter for PostgresAdapter {
         exec::run(&pool, query, None, RowSink::Stream(&tx)).await
     }
 
-    async fn execute_streaming_in_schema(
+    async fn execute_streaming_at(
         &self,
         query: &str,
-        schema: Option<&str>,
+        target: &QueryTarget,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
-        let Some(schema) = schema.filter(|s| !s.is_empty()) else {
-            return exec::run(&self.pool, query, None, RowSink::Stream(&tx)).await;
+        let pool = match &target.database {
+            Some(database) => self.pool_for_catalog(database).await?,
+            None => self.pool.clone(),
         };
-        let (pool, bare) = self.pool_for(schema).await?;
-        exec::run(&pool, query, Some(&bare), RowSink::Stream(&tx)).await
+        exec::run(&pool, query, target.schema.as_deref(), RowSink::Stream(&tx)).await
     }
 
     async fn get_foreign_keys(&self, schema: &str, table: &str) -> DbResult<Vec<ForeignKeyInfo>> {

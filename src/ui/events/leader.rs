@@ -251,7 +251,7 @@ pub(super) fn handle_global_leader(state: &mut AppState, key: KeyEvent) -> Optio
             return Some(Action::OpenScriptConnPicker);
         }
         if b.matches(Context::Leader, "open_script_schema_picker", &key) {
-            return Some(Action::OpenScriptSchemaPicker);
+            return Some(Action::OpenTargetPicker);
         }
         if b.matches(Context::Leader, "open_theme_picker", &key) {
             return Some(Action::OpenThemePicker);

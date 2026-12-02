@@ -9,7 +9,7 @@ mod persistence;
 mod query_results;
 mod query_run;
 mod schema_handlers;
-mod script_schema;
+mod script_target;
 mod spawns;
 mod tabs;
 #[cfg(test)]
@@ -361,8 +361,6 @@ pub struct App {
     /// one shared list, so it has to be rebuilt whenever another tab or
     /// sub-view comes to the front.
     diagnostics_view: Option<(TabId, Option<SubView>)>,
-    /// Script whose schema picker opens once its connection's list arrives.
-    pending_schema_picker: Option<TabId>,
     /// Databases whose schemas are being loaded, by connection.
     catalogs_loading: std::collections::HashSet<(String, String)>,
 }
@@ -381,7 +379,6 @@ impl App {
             cache_dir,
             next_run_id: 0,
             diagnostics_view: None,
-            pending_schema_picker: None,
             catalogs_loading: std::collections::HashSet::new(),
         }
     }
@@ -596,53 +593,16 @@ impl App {
         self.state.overlay = Some(Overlay::ScriptConnection);
     }
 
-    fn set_script_connection(&mut self, conn_name: &str) {
-        if !self.adapters.contains_key(conn_name) {
-            self.connect_by_name(conn_name);
-        }
-        if let Some(tab) = self.state.active_tab_mut()
-            && let TabKind::Script {
-                conn_name: ref mut cn,
-                ref file_path,
-                ref name,
-                ref mut schema,
-            } = tab.kind
-        {
-            let key = script_schema::script_key(name, file_path.as_deref());
-            // A schema of the previous connection means nothing on this one.
-            if cn.as_deref() != Some(conn_name) {
-                *schema = None;
-                persistence::save_script_schema(key, None);
-            }
-            *cn = Some(conn_name.to_string());
-            save_script_connection(key, conn_name);
-        }
-
-        // If this connection has no metadata loaded yet, trigger schema loading
-        // so completion works immediately without manually expanding the sidebar
-        let needs_metadata = self
-            .state
-            .engine
-            .metadata_indexes
-            .get(conn_name)
-            .is_none_or(|idx| idx.all_schemas().is_empty());
-        if needs_metadata && self.adapters.contains_key(conn_name) {
-            self.spawn_load_schemas(conn_name);
-        }
-
-        self.state.status_message = format!("Script → {conn_name}");
-        self.refresh_active_diagnostics();
-    }
     fn open_template_script(&mut self, conn_name: &str, schema: &str, obj_type: &str) {
         let db_type = self.db_type_of(conn_name).or(self.state.conn.db_type);
         // PostgreSQL cannot name another database in SQL, and SQL Server
         // refuses to in `CREATE VIEW`: the template says `schema.object` and
         // the script tab is pointed at `database.schema` so it runs there.
-        let (tab_schema, schema) = match (db_type, schema.rsplit_once('.')) {
+        let (target, schema) = match (db_type, schema.rsplit_once('.')) {
             (Some(DatabaseType::PostgreSQL | DatabaseType::SqlServer), Some((_, bare))) => {
-                (Some(schema.to_string()), bare)
+                (QueryTarget::from_schema(schema, true), bare)
             }
-            _ => (None, schema),
+            _ => (QueryTarget::default(), schema),
         };
         let template = match (obj_type, db_type) {
             ("TABLE", Some(DatabaseType::Oracle)) => format!(
@@ -695,7 +655,7 @@ impl App {
             file_path: None,
             name,
             conn_name: Some(conn_name.to_string()),
-            schema: tab_schema,
+            target,
         });
         if let Some(tab) = self.state.find_tab_mut(tab_id)
             && let Some(editor) = tab.editor.as_mut()
@@ -711,7 +671,7 @@ impl App {
             .state
             .active_tab()
             .map(|tab| (tab.id, tab.active_sub_view.clone()));
-        self.sync_script_schema();
+        self.sync_script_context();
         if view != self.diagnostics_view {
             self.diagnostics_view = view;
             self.state.engine.diagnostic_hover = None;

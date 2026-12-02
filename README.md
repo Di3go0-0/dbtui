@@ -78,6 +78,7 @@ Press `a` to add a new connection, or `?` for help.
 | `<Space>Enter` | Execute query at cursor |
 | `<Space>/` | Execute query in new result tab |
 | `<Space>c` | Pick connection for script |
+| `<Space>C` | Pick connection, database and schema for script |
 | `<Space>t` | Pick theme |
 | `<Space>bd` | Close tab |
 | `<Space>vd` | ER diagram of the selected schema or table |
@@ -212,12 +213,26 @@ is listed, the one the connection points at expands by itself, and the others
 get their own connection pool the first time they are expanded. Schemas are
 named `database.schema` wherever a schema is picked.
 
-Each script can run against its own database: `<Space>C` in a script lists the
-databases of its connection, and the choice is shown as `database.schema@connection`
-in the status bar, remembered with the script, and never affects other scripts.
-On SQL Server a script can also say `USE other` — it moves with it — or name any
-object in full (`database.schema.table`, completed as you type), and `GO` lines
-split it into batches.
+Each script is aimed somewhere of its own. `<Space>c` picks its connection;
+`<Space>C` opens the connections, databases and schemas side by side (as many
+columns as the engine has), and `Enter` aims the script at what is highlighted.
+How far to the right decides how much of a name completion writes, and where
+the script runs:
+
+| Aimed at | SQL Server | PostgreSQL | MySQL | Oracle |
+|----------|------------|------------|-------|--------|
+| Connection | `database.schema.table` | `schema.table` | `database.table` | `schema.table` |
+| Database | `schema.table` | `schema.table` | `table` | — |
+| Schema | `table` | `table` | — | `table` |
+
+The top bar shows the level and the status bar the place
+(`database.schema@connection`). It is remembered with the script and never
+affects another one. On SQL Server and MySQL a script that runs `USE other`
+moves with it, and on SQL Server `GO` lines split it into batches.
+
+A SQL Server session has no schema to set, so in a script aimed at a schema the
+unqualified names of its objects are sent with it; the text of a procedure,
+function, view or trigger is stored as written.
 
 ## Themes
 
@@ -263,7 +278,7 @@ Configuration and scripts are stored in the XDG data directory:
   scripts/           — SQL script files
   object_filters.json — Saved schema/object filters
   script_connections.json — Script-to-connection mappings
-  script_schemas.json — Script-to-schema (or database) mappings
+  script_targets.json — Database and schema each script is aimed at
   bind_variables.json    — Persisted bind variable values
   theme.txt          — Selected theme
 ```

@@ -164,17 +164,14 @@ pub trait DatabaseAdapter: Send + Sync {
         Ok(())
     }
 
-    /// Execute a query with the session pointed at `schema`, streaming results.
-    ///
-    /// PostgreSQL (`search_path`) and Oracle (`CURRENT_SCHEMA`) honour it
-    /// fully. SQL Server runs the query in the database of a
-    /// `database.schema`, but resolves unqualified names there through the
-    /// login's default schema, a user property no session can change. MySQL
-    /// ignores it. The default implementation drops the schema.
-    async fn execute_streaming_in_schema(
+    /// Execute a query where a script is aimed, streaming results: in a
+    /// database of the server, and with unqualified names resolving in a
+    /// schema first, when the target names them. A driver ignores the levels
+    /// its engine does not have.
+    async fn execute_streaming_at(
         &self,
         query: &str,
-        _schema: Option<&str>,
+        _target: &QueryTarget,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
         self.execute_streaming(query, tx).await

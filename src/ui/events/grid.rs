@@ -848,7 +848,7 @@ mod tests {
             "test".to_string(),
             Some("conn".to_string()),
             None,
-            None,
+            crate::core::models::QueryTarget::default(),
         );
         tab.query_result = Some(QueryResult {
             columns: vec!["id".to_string(), "name".to_string(), "age".to_string()],

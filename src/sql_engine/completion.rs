@@ -6,7 +6,7 @@
 use crate::core::models::DatabaseType;
 use crate::sql_engine::context::{CursorContext, SemanticContext};
 use crate::sql_engine::dialect::SqlDialect;
-use crate::sql_engine::metadata::{MetadataIndex, ObjectEntry, ObjectKind};
+use crate::sql_engine::metadata::{MetadataIndex, NamingLevel, ObjectEntry, ObjectKind};
 use crate::sql_engine::models::QualifiedName;
 
 // ---------------------------------------------------------------------------
@@ -191,14 +191,17 @@ impl FuzzyPattern {
 /// Match `name` and place the highlighted characters where `label` shows it,
 /// behind whatever qualifier or bracket the label adds.
 fn match_label(pat: &FuzzyPattern, name: &str, label: &str) -> Option<MatchResult> {
-    let mut m = pat.matches(name)?;
+    Some(place_match(pat.matches(name)?, name, label))
+}
+
+fn place_match(mut m: MatchResult, name: &str, label: &str) -> MatchResult {
     let offset = label
         .rfind(name)
         .map_or(0, |at| label[..at].chars().count());
     for position in &mut m.positions {
         *position += offset;
     }
-    Some(m)
+    m
 }
 
 fn find_substring(haystack: &[char], needle: &[char]) -> Option<usize> {
@@ -638,8 +641,10 @@ impl<'a> CompletionProvider<'a> {
             vec![ObjectKind::Procedure, ObjectKind::Function]
         };
 
-        for (entry, label) in self.reachable_objects(&kinds) {
-            if let Some(m) = match_label(&pat, &entry.display_name, &label) {
+        for entry in self.reachable_objects(&kinds) {
+            if let Some(m) = pat.matches(&entry.display_name) {
+                let label = self.object_label(entry);
+                let m = place_match(m, &entry.display_name, &label);
                 let kind = match entry.kind {
                     ObjectKind::Procedure => CompletionItemKind::Procedure,
                     ObjectKind::Function => CompletionItemKind::Function,
@@ -983,7 +988,10 @@ impl<'a> CompletionProvider<'a> {
                 // `database.schema`: the current database's schemas go by
                 // their bare name, the others are not reachable by it.
                 (Some(_), Some((_, bare))) => {
-                    if self.metadata.in_current_catalog(schema) {
+                    // From the connection a name starts with its database.
+                    let starts_with_database = self.metadata.has_catalogs()
+                        && self.metadata.naming_level() == Some(NamingLevel::Connection);
+                    if self.metadata.in_current_catalog(schema) && !starts_with_database {
                         let label = self.identifier(bare);
                         self.push_schema(bare, label, None, pat, items);
                     }
@@ -1032,31 +1040,42 @@ impl<'a> CompletionProvider<'a> {
         crate::sql_engine::quoting::quote_ident(Some(DatabaseType::SqlServer), name)
     }
 
-    /// Objects an unqualified name can reach, with the text that names each:
-    /// where schemas are `database.schema`, those of the current database,
-    /// qualified unless they live in the current schema.
-    fn reachable_objects(&self, kinds: &[ObjectKind]) -> Vec<(&ObjectEntry, String)> {
-        let current = self.metadata.current_schema().unwrap_or_default();
+    /// Objects a script can name from where it is aimed.
+    fn reachable_objects(&self, kinds: &[ObjectKind]) -> impl Iterator<Item = &ObjectEntry> {
+        let everywhere = self.metadata.has_catalogs()
+            && self.metadata.naming_level() == Some(NamingLevel::Connection);
         self.metadata
             .objects_by_kind(None, kinds)
             .into_iter()
-            .filter(|e| self.metadata.in_current_catalog(&e.schema_display))
-            .map(|entry| {
-                let name = self.identifier(&entry.display_name);
-                let label = match (
-                    self.metadata.current_catalog(),
-                    entry.schema_display.rsplit_once('.'),
-                ) {
-                    (Some(_), Some((_, schema)))
-                        if !entry.schema_display.eq_ignore_ascii_case(current) =>
-                    {
-                        format!("{}.{name}", self.identifier(schema))
-                    }
-                    _ => name,
-                };
-                (entry, label)
-            })
-            .collect()
+            .filter(move |e| everywhere || self.metadata.in_current_catalog(&e.schema_display))
+    }
+
+    /// The text that names an object from where the script is aimed: in full
+    /// from the connection, `schema.name` from a database, and the bare name
+    /// from the object's own schema.
+    fn object_label(&self, entry: &ObjectEntry) -> String {
+        let name = self.identifier(&entry.display_name);
+        let in_current_schema = self
+            .metadata
+            .current_schema()
+            .is_some_and(|current| entry.schema_display.eq_ignore_ascii_case(current));
+        let (database, schema) = match self.metadata.current_catalog() {
+            Some(_) => match entry.schema_display.rsplit_once('.') {
+                Some((database, schema)) => (Some(database), schema),
+                None => (None, entry.schema_display.as_str()),
+            },
+            None => (None, entry.schema_display.as_str()),
+        };
+        let schema_label = || format!("{}.{name}", self.identifier(schema));
+        match (self.metadata.naming_level(), database) {
+            (Some(NamingLevel::Connection), Some(database)) if self.metadata.has_catalogs() => {
+                format!("{}.{}", self.identifier(database), schema_label())
+            }
+            (Some(NamingLevel::Connection | NamingLevel::Database), _) => schema_label(),
+            _ if in_current_schema => name,
+            (Some(NamingLevel::Schema), _) | (None, Some(_)) => schema_label(),
+            (None, None) => name,
+        }
     }
 
     /// Add tables and views matching prefix.
@@ -1089,8 +1108,10 @@ impl<'a> CompletionProvider<'a> {
             ObjectKind::View,
             ObjectKind::MaterializedView,
         ];
-        for (entry, label) in self.reachable_objects(kinds) {
-            if let Some(m) = match_label(pat, &entry.display_name, &label) {
+        for entry in self.reachable_objects(kinds) {
+            if let Some(m) = pat.matches(&entry.display_name) {
+                let label = self.object_label(entry);
+                let m = place_match(m, &entry.display_name, &label);
                 let kind = if matches!(entry.kind, ObjectKind::View | ObjectKind::MaterializedView)
                 {
                     CompletionItemKind::View

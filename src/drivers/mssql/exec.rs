@@ -1,5 +1,6 @@
 //! Execution of user statements on SQL Server.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
@@ -10,6 +11,7 @@ use crate::core::error::{DbError, DbResult, ErrorPosition};
 use crate::core::models::DatabaseType;
 use crate::drivers::mssql::error::statement_error;
 use crate::drivers::mssql::pool::{MssqlClient, MssqlPool};
+use crate::drivers::mssql::qualify::{SchemaNames, qualify_batch};
 use crate::drivers::mssql::value::mssql_row_to_strings;
 use crate::drivers::sink::{RowSink, RowWriter, success_message};
 use crate::drivers::statement::{Batch, contains_keyword, is_row_producing, split_go_batches};
@@ -29,15 +31,33 @@ enum Completion {
 /// The pool's other users must find the session as they left it, so whatever
 /// the script did to it is undone: a `USE` is reverted, and a transaction
 /// left open is rolled back and reported.
-pub(super) async fn run(pool: &Arc<MssqlPool>, sql: &str, sink: RowSink<'_>) -> DbResult<()> {
+///
+/// With a `schema`, unqualified names resolve in it first.
+pub(super) async fn run(
+    pool: &Arc<MssqlPool>,
+    sql: &str,
+    schema: Option<&str>,
+    sink: RowSink<'_>,
+) -> DbResult<()> {
     let mut writer = RowWriter::new(sink);
-    let batches = split_go_batches(sql);
+    let mut batches = split_go_batches(sql);
     let mut pooled = pool.get().await?;
     // Until the session is known to be clean, dropping it closes it: the tab
     // may be closed or the query cancelled at any point.
     pooled.set_reusable(false);
 
     let client = pooled.client()?;
+    if let Some(schema) = schema
+        && let Some(mut names) = schema_names(client, schema).await?
+    {
+        for batch in &mut batches {
+            // After a `USE` the names are another database's.
+            if contains_keyword(DatabaseType::SqlServer, &batch.sql, &["USE"]) {
+                break;
+            }
+            batch.sql = qualify_batch(&batch.sql, &mut names);
+        }
+    }
     let completion = match run_batches(client, &batches, &mut writer).await? {
         Completion::ReceiverGone => return Ok(()),
         completion => completion,
@@ -63,6 +83,43 @@ pub(super) async fn run(pool: &Arc<MssqlPool>, sql: &str, sink: RowSink<'_>) -> 
     }
     writer.finish().await;
     Ok(())
+}
+
+/// The objects of `schema`, and those an unqualified name reaches anyway.
+/// `None` when the schema is the login's default, where there is nothing to
+/// qualify.
+async fn schema_names(client: &mut MssqlClient, schema: &str) -> DbResult<Option<SchemaNames>> {
+    const SQL: &str = "SELECT LOWER(o.name), \
+            CAST(CASE WHEN s.name = @P1 THEN 1 ELSE 0 END AS int), \
+            CAST(CASE WHEN SCHEMA_NAME() = @P1 THEN 1 ELSE 0 END AS int) \
+         FROM sys.schemas s LEFT JOIN sys.objects o ON o.schema_id = s.schema_id \
+           AND o.type IN ('U','V','P','PC','X','FN','IF','TF','AF','FS','FT','SN','SO','TR') \
+         WHERE s.name IN (@P1, SCHEMA_NAME(), N'dbo')";
+    let rows = client
+        .query(SQL, &[&schema])
+        .await
+        .map_err(|e| statement_error(&e))?
+        .into_first_result()
+        .await
+        .map_err(|e| statement_error(&e))?;
+    let mut names = SchemaNames {
+        schema: schema.to_string(),
+        inside: HashSet::new(),
+        reachable: HashSet::new(),
+    };
+    for row in &rows {
+        if row.get::<i32, _>(2) == Some(1) {
+            return Ok(None);
+        }
+        if let Some(name) = row.get::<&str, _>(0) {
+            if row.get::<i32, _>(1) == Some(1) {
+                names.inside.insert(name.to_string());
+            } else {
+                names.reachable.insert(name.to_string());
+            }
+        }
+    }
+    Ok(Some(names))
 }
 
 /// What a script may have changed in its session.

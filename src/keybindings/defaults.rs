@@ -240,6 +240,9 @@ pub fn defaults() -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
     add(&mut overlay, "confirm", &["Enter"]);
     add(&mut overlay, "nav_down", &["j", "Down"]);
     add(&mut overlay, "nav_up", &["k", "Up"]);
+    add(&mut overlay, "nav_left", &["h", "Left"]);
+    add(&mut overlay, "nav_right", &["l", "Right"]);
+    add(&mut overlay, "filter", &["/"]);
     out.insert("overlay".to_string(), overlay);
 
     out

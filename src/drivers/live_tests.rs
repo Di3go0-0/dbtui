@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::core::DatabaseAdapter;
 use crate::core::error::DbResult;
-use crate::core::models::{ConnectionConfig, DatabaseType, QueryResult};
+use crate::core::models::{ConnectionConfig, DatabaseType, QueryResult, QueryTarget};
 use crate::drivers::create_adapter;
 
 /// Parse `host:port:user:password:database` from the environment.
@@ -53,8 +53,23 @@ async fn stream(
     sql: &str,
     schema: Option<&str>,
 ) -> DbResult<QueryResult> {
+    let has_catalogs = matches!(
+        adapter.db_type(),
+        DatabaseType::PostgreSQL | DatabaseType::SqlServer
+    );
+    let target = schema.map_or_else(QueryTarget::default, |s| {
+        QueryTarget::from_schema(s, has_catalogs)
+    });
+    stream_at(adapter, sql, &target).await
+}
+
+async fn stream_at(
+    adapter: &dyn DatabaseAdapter,
+    sql: &str,
+    target: &QueryTarget,
+) -> DbResult<QueryResult> {
     let (tx, mut rx) = mpsc::channel(4);
-    let run = adapter.execute_streaming_in_schema(sql, schema, tx);
+    let run = adapter.execute_streaming_at(sql, target, tx);
     let collect = async {
         let mut result = QueryResult {
             columns: vec![],
@@ -371,6 +386,20 @@ async fn live_mysql() {
     assert_eq!(mixed.rows, [["José", "0x6162", "tx", "0x6364", "xyz"]]);
     run(db, "DROP TABLE dbtui_live.b").await;
 
+    // A script's database, and `USE`, stay where they belong.
+    let here = stream(db, "SELECT DATABASE()", Some("dbtui_live"))
+        .await
+        .expect("in the script's database");
+    assert_eq!(here.rows, [["dbtui_live"]]);
+    stream(db, "SELECT id FROM t", Some("dbtui_live"))
+        .await
+        .expect("a bare table of the script's database");
+    let before = run(db, "SELECT DATABASE()").await.rows;
+    run(db, "USE dbtui_live").await;
+    for _ in 0..5 {
+        assert_eq!(run(db, "SELECT DATABASE()").await.rows, before);
+    }
+
     // An empty result still has headers.
     let empty = run(db, "SELECT id, note FROM dbtui_live.t WHERE 1 = 0").await;
     assert_eq!(empty.columns, ["id", "note"]);
@@ -574,6 +603,48 @@ async fn live_mssql() {
     db.execute_for_schema("DROP PROCEDURE [dbo].[say]", "dbtui_live_b.dbo")
         .await
         .expect("drop");
+
+    // A schema other than the login's default: its objects go by their bare
+    // name, next to the reachable ones of dbo.
+    stream(db, "CREATE SCHEMA crm", b).await.expect("schema");
+    let crm = Some("dbtui_live_b.crm");
+    stream(db, "CREATE TABLE clients (id int, note_id int)", crm)
+        .await
+        .expect("created in crm");
+    stream(db, "CREATE VIEW v AS SELECT id FROM clients", crm)
+        .await
+        .expect("a view of crm reads crm");
+    stream(db, "CREATE PROC p AS SELECT id FROM clients", crm)
+        .await
+        .expect("a procedure of crm reads crm");
+    stream(
+        db,
+        "INSERT INTO clients VALUES (7, 1)\nGO\nUPDATE c SET id = 8 FROM clients c",
+        crm,
+    )
+    .await
+    .expect("dml in crm");
+    for sql in [
+        "SELECT c.id FROM clients c JOIN notes n ON n.id = c.note_id",
+        "WITH x AS (SELECT id FROM clients) SELECT * FROM x",
+        "SELECT id FROM v",
+        "EXEC p",
+    ] {
+        let rows = stream(db, sql, crm).await.expect(sql);
+        assert_eq!(rows.rows, [["8"]], "{sql}");
+    }
+    let err = stream(db, "SELECT 1 FROM clients", b)
+        .await
+        .expect_err("clients is crm's, not dbo's");
+    println!("mssql: {err}");
+    let in_database = stream_at(
+        db,
+        "SELECT id FROM crm.clients",
+        &QueryTarget::database("dbtui_live_b"),
+    )
+    .await
+    .expect("a database target takes schema.table");
+    assert_eq!(in_database.rows, [["8"]]);
 
     // Metadata.
     let catalogs = db.get_catalogs().await.expect("catalogs");

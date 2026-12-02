@@ -91,7 +91,7 @@ impl App {
                     file_path: None,
                     name,
                     conn_name: None,
-                    schema: None,
+                    target: QueryTarget::default(),
                 });
             }
             Action::CloseTab => {
@@ -177,11 +177,14 @@ impl App {
                     self.load_catalog_if_needed(&conn_name, &catalog);
                 }
             }
-            Action::OpenScriptSchemaPicker => {
-                self.open_script_schema_picker();
+            Action::OpenTargetPicker => {
+                self.open_target_picker();
             }
-            Action::SetScriptSchema { schema } => {
-                self.set_script_schema(schema);
+            Action::LoadTargetColumn => {
+                self.load_target_column();
+            }
+            Action::SetScriptTarget { conn_name, target } => {
+                self.set_script_target(&conn_name, target);
             }
             Action::OpenThemePicker => {
                 self.state.overlay = Some(crate::ui::state::Overlay::ThemePicker);

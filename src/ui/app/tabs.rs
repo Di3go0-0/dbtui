@@ -1,7 +1,7 @@
 use crate::ui::state::{Focus, Overlay, TabGroup};
 use crate::ui::tabs::{SubFocus, TabKind};
 
-use super::{App, load_script_connection, persistence::load_script_schema};
+use super::{App, load_script_connection, persistence::load_script_target};
 
 impl App {
     pub(super) fn handle_close_tab(&mut self) {
@@ -290,7 +290,19 @@ impl App {
                 let saved_conn =
                     load_script_connection(name).or_else(|| load_script_connection(&display_name));
 
-                let saved_schema = saved_conn.as_ref().and(load_script_schema(name));
+                let saved_target = saved_conn
+                    .as_deref()
+                    .map(|conn| {
+                        let has_catalogs = matches!(
+                            self.state.target_db_type(conn),
+                            Some(
+                                crate::core::models::DatabaseType::PostgreSQL
+                                    | crate::core::models::DatabaseType::SqlServer
+                            )
+                        );
+                        load_script_target(name, has_catalogs)
+                    })
+                    .unwrap_or_default();
 
                 // Auto-connect if saved connection exists but isn't active
                 let needs_connect = saved_conn
@@ -306,10 +318,10 @@ impl App {
                     file_path: Some(format!("{name}.sql")),
                     name: display_name,
                     conn_name: saved_conn.clone(),
-                    schema: saved_schema,
+                    target: saved_target,
                 });
                 if let Some(conn_name) = &saved_conn {
-                    self.load_script_catalogs(conn_name);
+                    self.load_script_targets(conn_name);
                 }
                 if let Some(tab) = self.state.find_tab_mut(tab_id) {
                     if let Some(editor) = tab.editor.as_mut() {

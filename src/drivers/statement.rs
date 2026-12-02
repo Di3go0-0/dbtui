@@ -171,7 +171,7 @@ fn go_repeat(line: &str) -> Option<usize> {
 
 /// Index just past the comment, literal or quoted identifier opening at `i`,
 /// or `None` when nothing opens there.
-fn skip_opaque(db: DatabaseType, chars: &[char], i: usize) -> Option<usize> {
+pub(crate) fn skip_opaque(db: DatabaseType, chars: &[char], i: usize) -> Option<usize> {
     let next = chars.get(i + 1).copied();
     Some(match chars[i] {
         '-' if next == Some('-') => skip_line(chars, i),

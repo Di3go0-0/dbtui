@@ -241,7 +241,7 @@ impl App {
             file_path: None,
             name: name.clone(),
             conn_name: Some(conn_name),
-            schema: None,
+            target: QueryTarget::default(),
         });
         if let Some(tab) = self.state.find_tab_mut(tab_id)
             && let Some(editor) = tab.editor.as_mut()

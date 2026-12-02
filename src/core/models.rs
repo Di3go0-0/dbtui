@@ -198,3 +198,63 @@ pub struct ConnectionConfig {
 fn default_group() -> String {
     "Default".to_string()
 }
+
+/// Where a script runs: a connection, one of its databases, or a schema.
+///
+/// MySQL's databases are schemas here, as everywhere else; Oracle has no
+/// databases to choose from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryTarget {
+    pub database: Option<String>,
+    pub schema: Option<String>,
+}
+
+impl QueryTarget {
+    pub fn database(name: impl Into<String>) -> Self {
+        Self {
+            database: Some(name.into()),
+            schema: None,
+        }
+    }
+
+    /// A schema as the explorer names it: `database.schema` when the
+    /// connection has a catalog level (the database may contain dots), the
+    /// bare name otherwise.
+    pub fn from_schema(name: &str, has_catalogs: bool) -> Self {
+        match name.rsplit_once('.') {
+            Some((database, schema)) if has_catalogs => Self {
+                database: Some(database.to_string()),
+                schema: Some(schema.to_string()),
+            },
+            _ => Self {
+                database: None,
+                schema: Some(name.to_string()),
+            },
+        }
+    }
+
+    /// Neither a database nor a schema: the connection as it is.
+    pub fn is_connection(&self) -> bool {
+        self.database.is_none() && self.schema.is_none()
+    }
+
+    /// The schema in the explorer's form.
+    pub fn qualified_schema(&self) -> Option<String> {
+        match (&self.database, &self.schema) {
+            (Some(database), Some(schema)) => Some(format!("{database}.{schema}")),
+            (None, Some(schema)) => Some(schema.clone()),
+            (_, None) => None,
+        }
+    }
+}
+
+/// `database.schema`, `database` or `schema`; empty for a connection.
+impl std::fmt::Display for QueryTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.qualified_schema(), &self.database) {
+            (Some(schema), _) => f.write_str(&schema),
+            (None, Some(database)) => f.write_str(database),
+            (None, None) => Ok(()),
+        }
+    }
+}

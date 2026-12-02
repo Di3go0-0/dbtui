@@ -14,6 +14,7 @@ use futures_util::TryStreamExt;
 use sqlx::mysql::{MySqlConnection, MySqlPool};
 use sqlx::{AssertSqlSafe, Column as _, Either, Executor, Row, SqlSafeStr as _, Statement};
 
+use crate::core::adapter::leading_keyword;
 use crate::core::error::DbResult;
 use crate::core::models::DatabaseType;
 use crate::drivers::mysql::error::{plain_error, statement_error};
@@ -38,6 +39,9 @@ enum Completion {
 /// mid-stream drops the transaction, which rolls it back.
 pub(super) async fn run(pool: &MySqlPool, sql: &str, sink: RowSink<'_>) -> DbResult<()> {
     let mut writer = RowWriter::new(sink);
+    if leading_keyword(sql) == "USE" {
+        return run_use(pool, sql, writer).await;
+    }
     let mut tx = pool.begin().await.map_err(|e| plain_error(&e))?;
 
     match run_statement(&mut tx, sql, &mut writer).await {
@@ -54,6 +58,18 @@ pub(super) async fn run(pool: &MySqlPool, sql: &str, sink: RowSink<'_>) -> DbRes
         }
     }
 
+    writer.finish().await;
+    Ok(())
+}
+
+/// Run a `USE` on a connection that is closed afterwards: back in the pool, it
+/// would leave whoever came next in that database.
+async fn run_use(pool: &MySqlPool, sql: &str, mut writer: RowWriter<'_>) -> DbResult<()> {
+    let mut conn = pool.acquire().await.map_err(|e| plain_error(&e))?;
+    let outcome = run_statement(&mut conn, sql, &mut writer).await;
+    let _ = conn.close().await;
+    outcome.map_err(|e| statement_error(&e))?;
+    writer.set_message(success_message(None));
     writer.finish().await;
     Ok(())
 }

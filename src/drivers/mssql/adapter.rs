@@ -73,11 +73,14 @@ impl MssqlAdapter {
 
     /// The pool a statement aimed at `schema` runs on: `database.schema` goes
     /// to that database's pool, a bare name to the connection's own.
-    async fn pool_for(&self, schema: Option<&str>) -> DbResult<Arc<MssqlPool>> {
-        let catalog = match schema.map(split_qualified) {
-            Some((Some(catalog), _)) if !catalog.eq_ignore_ascii_case(&self.pool.database) => {
-                catalog
-            }
+    async fn pool_for(&self, schema: &str) -> DbResult<Arc<MssqlPool>> {
+        self.pool_of(split_qualified(schema).0).await
+    }
+
+    /// The pool of one database, or the connection's own.
+    async fn pool_of(&self, database: Option<&str>) -> DbResult<Arc<MssqlPool>> {
+        let catalog = match database {
+            Some(catalog) if !catalog.eq_ignore_ascii_case(&self.pool.database) => catalog,
             _ => return Ok(Arc::clone(&self.pool)),
         };
         if let Some(pool) = self.pools.lock().await.get(catalog) {
@@ -467,7 +470,7 @@ impl DatabaseAdapter for MssqlAdapter {
 
     async fn execute(&self, query: &str) -> DbResult<QueryResult> {
         let mut result = empty_result();
-        exec::run(&self.pool, query, RowSink::Collect(&mut result)).await?;
+        exec::run(&self.pool, query, None, RowSink::Collect(&mut result)).await?;
         Ok(result)
     }
 
@@ -476,23 +479,23 @@ impl DatabaseAdapter for MssqlAdapter {
         query: &str,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
-        exec::run(&self.pool, query, RowSink::Stream(&tx)).await
+        exec::run(&self.pool, query, None, RowSink::Stream(&tx)).await
     }
 
-    async fn execute_streaming_in_schema(
+    async fn execute_streaming_at(
         &self,
         query: &str,
-        schema: Option<&str>,
+        target: &QueryTarget,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
-        let pool = self.pool_for(schema).await?;
-        exec::run(&pool, query, RowSink::Stream(&tx)).await
+        let pool = self.pool_of(target.database.as_deref()).await?;
+        exec::run(&pool, query, target.schema.as_deref(), RowSink::Stream(&tx)).await
     }
 
     async fn execute_for_schema(&self, query: &str, schema: &str) -> DbResult<QueryResult> {
-        let pool = self.pool_for(Some(schema)).await?;
+        let pool = self.pool_for(schema).await?;
         let mut result = empty_result();
-        exec::run(&pool, query, RowSink::Collect(&mut result)).await?;
+        exec::run(&pool, query, None, RowSink::Collect(&mut result)).await?;
         Ok(result)
     }
 
@@ -502,8 +505,8 @@ impl DatabaseAdapter for MssqlAdapter {
         schema: &str,
         tx: mpsc::Sender<DbResult<QueryBatch>>,
     ) -> DbResult<()> {
-        let pool = self.pool_for(Some(schema)).await?;
-        exec::run(&pool, query, RowSink::Stream(&tx)).await
+        let pool = self.pool_for(schema).await?;
+        exec::run(&pool, query, None, RowSink::Stream(&tx)).await
     }
 }
 

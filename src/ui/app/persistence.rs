@@ -439,7 +439,7 @@ impl App {
                 ref mut name,
                 ref mut file_path,
                 ref conn_name,
-                ref schema,
+                ref target,
             } = tab.kind
         {
             // Derive the save path: use file_path (which includes collection prefix)
@@ -464,7 +464,7 @@ impl App {
                         if let Some(conn_name) = conn_name {
                             save_script_connection(&save_path, conn_name);
                         }
-                        save_script_schema(&save_path, schema.as_deref());
+                        save_script_target(&save_path, target);
                         if let Some(editor) = tab.editor.as_mut() {
                             editor.modified = false;
                         }
@@ -486,28 +486,37 @@ impl App {
 
 /// Load the saved connection name for a script
 pub(super) fn load_script_connection(script_name: &str) -> Option<String> {
-    load_script_map(SCRIPT_CONNECTIONS)?.remove(script_name)
+    load_script_map::<String>(SCRIPT_CONNECTIONS)?.remove(script_name)
 }
 
 /// Save the connection name for a script
 pub(super) fn save_script_connection(script_name: &str, conn_name: &str) {
-    save_script_entry(SCRIPT_CONNECTIONS, script_name, Some(conn_name));
+    save_script_entry(SCRIPT_CONNECTIONS, script_name, conn_name.to_string());
 }
 
-/// The schema a script was last pointed at
-pub(super) fn load_script_schema(script_name: &str) -> Option<String> {
-    load_script_map(SCRIPT_SCHEMAS)?.remove(script_name)
+/// Where a script was last aimed. `has_catalogs` says whether its connection
+/// names schemas `database.schema`, for targets saved by 0.6.1 as one string.
+pub(super) fn load_script_target(script_name: &str, has_catalogs: bool) -> QueryTarget {
+    load_script_map::<QueryTarget>(SCRIPT_TARGETS)
+        .and_then(|mut map| map.remove(script_name))
+        .or_else(|| {
+            let schema = load_script_map::<String>(SCRIPT_SCHEMAS)?.remove(script_name)?;
+            Some(QueryTarget::from_schema(&schema, has_catalogs))
+        })
+        .unwrap_or_default()
 }
 
-/// Remember the schema a script runs against, or forget it.
-pub(super) fn save_script_schema(script_name: &str, schema: Option<&str>) {
-    save_script_entry(SCRIPT_SCHEMAS, script_name, schema);
+/// Remember where a script is aimed.
+pub(super) fn save_script_target(script_name: &str, target: &QueryTarget) {
+    save_script_entry(SCRIPT_TARGETS, script_name, target.clone());
 }
 
 const SCRIPT_CONNECTIONS: &str = "script_connections.json";
+const SCRIPT_TARGETS: &str = "script_targets.json";
+/// Written by 0.6.1 only.
 const SCRIPT_SCHEMAS: &str = "script_schemas.json";
 
-type ScriptMap = std::collections::HashMap<String, String>;
+type ScriptMap<T> = std::collections::HashMap<String, T>;
 
 fn script_map_path(file: &str) -> Option<std::path::PathBuf> {
     // Tests drive the app without touching the user's own settings.
@@ -518,24 +527,23 @@ fn script_map_path(file: &str) -> Option<std::path::PathBuf> {
     Some(store.dir_path().join(file))
 }
 
-fn load_script_map(file: &str) -> Option<ScriptMap> {
+fn load_script_map<T: serde::de::DeserializeOwned>(file: &str) -> Option<ScriptMap<T>> {
     let data = std::fs::read_to_string(script_map_path(file)?).ok()?;
     serde_json::from_str(&data).ok()
 }
 
-fn save_script_entry(file: &str, script_name: &str, value: Option<&str>) {
+fn save_script_entry<T>(file: &str, script_name: &str, value: T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq,
+{
     let Some(path) = script_map_path(file) else {
         return;
     };
     let mut map = load_script_map(file).unwrap_or_default();
-    let before = map.get(script_name).cloned();
-    if before.as_deref() == value {
+    if map.get(script_name) == Some(&value) {
         return;
     }
-    match value {
-        Some(value) => map.insert(script_name.to_string(), value.to_string()),
-        None => map.remove(script_name),
-    };
+    map.insert(script_name.to_string(), value);
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = std::fs::write(&path, json);
     }

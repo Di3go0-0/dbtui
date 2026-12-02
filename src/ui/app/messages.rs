@@ -734,9 +734,11 @@ impl App {
                     let index = self.state.engine.metadata_indexes.get(&conn)?;
                     let schema = tab
                         .kind
-                        .schema_override()
-                        .or(index.default_schema())?
-                        .to_string();
+                        .target()
+                        .and_then(|target| {
+                            super::script_target::effective_schema(index.db_type(), target)
+                        })
+                        .or_else(|| index.default_schema().map(str::to_string))?;
                     Some((conn, schema))
                 });
                 if let Some((conn, schema)) = target {

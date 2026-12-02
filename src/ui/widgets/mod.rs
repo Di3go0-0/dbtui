@@ -10,4 +10,5 @@ pub mod properties;
 pub mod schema_filter;
 pub mod sidebar;
 pub mod statusbar;
+pub mod target_picker;
 pub mod text_fit;

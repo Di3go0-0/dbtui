@@ -1,11 +1,13 @@
 mod connection;
 mod dialogs;
 mod scripts;
+mod target_picker;
 mod tree;
 
 pub use connection::*;
 pub use dialogs::*;
 pub use scripts::*;
+pub use target_picker::*;
 pub use tree::*;
 
 use std::collections::HashMap;
@@ -58,7 +60,7 @@ pub enum Overlay {
     ConfirmQuit,
     SaveScriptName,
     ScriptConnection,
-    ScriptSchema,
+    ScriptTarget,
     ThemePicker,
     BindVariables,
     SaveGridChanges,
@@ -409,13 +411,13 @@ impl AppState {
                 file_path,
                 name,
                 conn_name,
-                schema,
+                target,
             } => WorkspaceTab::new_script(
                 id,
                 name.clone(),
                 file_path.clone(),
                 conn_name.clone(),
-                schema.clone(),
+                target.clone(),
             ),
             TabKind::Table {
                 conn_name,

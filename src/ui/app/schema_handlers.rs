@@ -58,8 +58,7 @@ impl App {
                 .insert((conn_name.clone(), own.clone()));
             self.spawn_load_catalog_schemas(&conn_name, &own);
         }
-        self.load_script_catalogs(&conn_name);
-        self.open_pending_schema_picker(&conn_name);
+        self.load_script_targets(&conn_name);
     }
 
     /// The listed database the connection opened: what the driver reports,
@@ -358,7 +357,7 @@ impl App {
         }
         self.state.status_message = format!("Schemas loaded for {conn_name} - F to filter");
         self.finish_loading();
-        self.open_pending_schema_picker(&conn_name);
+        self.load_script_targets(&conn_name);
         // Nothing else re-checks the script that was waiting for this.
         self.refresh_active_diagnostics();
     }
@@ -500,6 +499,13 @@ impl App {
 
         if already_in_tree {
             self.adapters.insert(name.clone(), Arc::clone(&adapter));
+            // Completion and diagnostics pick their dialect from here.
+            self.state
+                .engine
+                .metadata_indexes
+                .entry(name.clone())
+                .or_default()
+                .set_db_type(adapter.db_type());
             self.state.conn.connected = true;
             self.state.conn.name = Some(name.clone());
             self.state.conn.db_type = Some(adapter.db_type());

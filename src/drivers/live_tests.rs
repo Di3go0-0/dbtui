@@ -651,6 +651,14 @@ async fn live_mssql() {
     assert!(catalogs.iter().any(|c| c.name == "dbtui live a"));
     let schemas = db.get_schemas_in("dbtui live a").await.expect("schemas");
     assert!(schemas.iter().any(|s| s.name == "dbo"), "{schemas:?}");
+    // Schemas other than dbo, and their objects, are read from inside the
+    // database they belong to, not through `[db].sys.*` from the login's own.
+    let schemas = db.get_schemas_in("dbtui_live_b").await.expect("schemas");
+    assert!(schemas.iter().any(|s| s.name == "crm"), "{schemas:?}");
+    let tables = db.get_tables("dbtui_live_b.crm").await.expect("tables");
+    assert!(tables.iter().any(|t| t.name == "clients"), "{tables:?}");
+    let views = db.get_views("dbtui_live_b.crm").await.expect("views");
+    assert!(views.iter().any(|v| v.name == "v"), "{views:?}");
     let columns = db
         .get_columns("dbtui live a.dbo", "notes")
         .await

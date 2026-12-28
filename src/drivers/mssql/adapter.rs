@@ -5,10 +5,11 @@
 //! views rather than `INFORMATION_SCHEMA`, which is a lossy ANSI shim on SQL
 //! Server (no filtered indexes, no computed-column flags, no sequences).
 //!
-//! A connection reaches every database of its server. Metadata of another
-//! database is read through three-part names (`[db].sys.tables`); user
-//! statements that target one run on that database's own pool, because
-//! unqualified names, `CREATE PROCEDURE` and the like only work from inside.
+//! A connection reaches every database of its server. Both the metadata of
+//! another database and the user statements that target one run on that
+//! database's own pool: unqualified names, `CREATE PROCEDURE` and the like
+//! only work from inside, and catalog views read through three-part names
+//! (`[db].sys.schemas`) can hide schemas the same login sees from inside.
 
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -95,57 +96,67 @@ impl MssqlAdapter {
         Ok(Arc::clone(pools.entry(catalog.to_string()).or_insert(pool)))
     }
 
-    /// Run a parameterized catalog query and collect its first result set.
-    async fn fetch(&self, sql: &str, params: &[&dyn ToSql]) -> DbResult<Vec<Row>> {
-        let mut pooled = self.pool.get().await?;
-        let result = async {
-            let client = pooled.client()?;
-            let stream = client
-                .query(sql, params)
-                .await
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            stream
-                .into_first_result()
-                .await
-                .map_err(|e| DbError::QueryFailed(e.to_string()))
+    /// Where the catalog queries of one database run, and the prefix their
+    /// `{p}` placeholders expand to.
+    ///
+    /// Each database's metadata is read from inside that database, on its own
+    /// pool, the way SSMS or DBeaver do. Three-part names from the
+    /// connection's own database (`[db].sys.schemas` run from `master`) were
+    /// the first approach, but on real servers they came back with only the
+    /// schemas the login can see from outside — `dbo` and nothing in it —
+    /// while the same login connected to the database saw every schema.
+    /// When the database cannot be opened directly the three-part form is
+    /// still tried, so the tree degrades instead of failing.
+    async fn catalog_target(&self, catalog: Option<&str>) -> (Arc<MssqlPool>, String) {
+        match self.pool_of(catalog).await {
+            Ok(pool) => (pool, String::new()),
+            Err(_) => (Arc::clone(&self.pool), catalog_prefix(catalog)),
         }
-        .await;
+    }
 
-        match result {
-            Ok(rows) => Ok(rows),
-            Err(e) => {
-                pooled.discard();
-                Err(e)
-            }
-        }
+    /// Run a catalog query `template` in `catalog` (or the connection's own
+    /// database), expanding `{p}` as [`Self::catalog_target`] decides.
+    async fn fetch_in(
+        &self,
+        catalog: Option<&str>,
+        template: &str,
+        params: &[&dyn ToSql],
+    ) -> DbResult<Vec<Row>> {
+        let (pool, prefix) = self.catalog_target(catalog).await;
+        let sql = template.replace("{p}", &prefix);
+        fetch_on(&pool, &sql, params).await
+    }
+
+    /// Run a parameterized catalog query on the connection's own database.
+    async fn fetch(&self, sql: &str, params: &[&dyn ToSql]) -> DbResult<Vec<Row>> {
+        fetch_on(&self.pool, sql, params).await
     }
 
     /// Fetch a single-column list of object names for one schema.
     ///
     /// `template` is SQL where `{p}` marks each catalog-qualified reference;
-    /// it expands to `[database].` when `schema` carries one.
+    /// it expands to nothing when the query runs inside the database `schema`
+    /// names, and to `[database].` only on the fallback path.
     async fn fetch_names(&self, template: &str, schema: &str) -> DbResult<Vec<String>> {
         let (catalog, schema) = split_qualified(schema);
-        let sql = template.replace("{p}", &catalog_prefix(catalog));
-        let rows = self.fetch(&sql, &[&schema]).await?;
+        let rows = self.fetch_in(catalog, template, &[&schema]).await?;
         Ok(rows.iter().map(|r| text(r, 0)).collect())
     }
 
-    /// List the non-system schemas of one database. `prefix` is `[db].` or empty.
-    async fn schemas_with_prefix(&self, prefix: &str) -> DbResult<Vec<Schema>> {
-        let sql = format!(
-            "SELECT s.name FROM {prefix}sys.schemas s \
+    /// List the non-system schemas of one database, or of the connection's own.
+    async fn schemas_of(&self, catalog: Option<&str>) -> DbResult<Vec<Schema>> {
+        let template = format!(
+            "SELECT s.name FROM {{p}}sys.schemas s \
              WHERE s.name NOT IN ({SYSTEM_SCHEMAS}) ORDER BY s.name"
         );
-        let rows = self.fetch(&sql, &[]).await?;
+        let rows = self.fetch_in(catalog, &template, &[]).await?;
         Ok(rows.iter().map(|r| Schema { name: text(r, 0) }).collect())
     }
 
     /// Run a two-parameter catalog query for one schema-qualified object.
     async fn fetch_object(&self, template: &str, schema: &str, object: &str) -> DbResult<Vec<Row>> {
         let (catalog, schema) = split_qualified(schema);
-        let sql = template.replace("{p}", &catalog_prefix(catalog));
-        self.fetch(&sql, &[&schema, &object]).await
+        self.fetch_in(catalog, template, &[&schema, &object]).await
     }
 
     /// Foreign keys of `table`, or of the whole schema when `table` is None.
@@ -155,8 +166,9 @@ impl MssqlAdapter {
         table: Option<&str>,
     ) -> DbResult<Vec<ForeignKeyInfo>> {
         let (catalog, schema) = split_qualified(schema);
-        let sql = FOREIGN_KEYS_SQL.replace("{p}", &catalog_prefix(catalog));
-        let rows = self.fetch(&sql, &[&schema, &table]).await?;
+        let rows = self
+            .fetch_in(catalog, FOREIGN_KEYS_SQL, &[&schema, &table])
+            .await?;
         // Referenced schemas come back bare; name them the way the explorer
         // names the schema asked about, so the two compare equal.
         let qualify = |name: String| match catalog {
@@ -174,6 +186,32 @@ impl MssqlAdapter {
                 referenced_column: text(r, 5),
             })
             .collect())
+    }
+}
+
+/// Run a parameterized catalog query on `pool` and collect its first result
+/// set. A connection whose query failed is discarded rather than reused.
+async fn fetch_on(pool: &Arc<MssqlPool>, sql: &str, params: &[&dyn ToSql]) -> DbResult<Vec<Row>> {
+    let mut pooled = pool.get().await?;
+    let result = async {
+        let client = pooled.client()?;
+        let stream = client
+            .query(sql, params)
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        stream
+            .into_first_result()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))
+    }
+    .await;
+
+    match result {
+        Ok(rows) => Ok(rows),
+        Err(e) => {
+            pooled.discard();
+            Err(e)
+        }
     }
 }
 
@@ -242,12 +280,11 @@ impl DatabaseAdapter for MssqlAdapter {
     }
 
     async fn get_schemas(&self) -> DbResult<Vec<Schema>> {
-        self.schemas_with_prefix("").await
+        self.schemas_of(None).await
     }
 
     async fn get_schemas_in(&self, catalog: &str) -> DbResult<Vec<Schema>> {
-        self.schemas_with_prefix(&catalog_prefix(Some(catalog)))
-            .await
+        self.schemas_of(Some(catalog)).await
     }
 
     async fn get_tables(&self, schema: &str) -> DbResult<Vec<Table>> {

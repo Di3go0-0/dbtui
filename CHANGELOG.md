@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6.3 — 2026-12-28
+
+SQL Server databases show all their schemas in the explorer.
+
+### Fixed
+- **Only `dbo`, and empty, under each SQL Server database** — the explorer read
+  every database's catalog from the connection's own one (`[db].sys.schemas`
+  from `master`), which could hide the schemas, tables, views and routines the
+  same login sees from inside. Metadata is now read from inside each database,
+  on its own connection, like the statements that target it; the three-part
+  form is kept only for a database that cannot be opened directly.
+
 ## v0.6.2 — 2026-12-01
 
 One picker for where a script runs. `<Space>C` shows connections, databases and
